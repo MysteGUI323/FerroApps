@@ -9,6 +9,7 @@ use ferrocam_core::{CameraInfo, Frame, Orientation, Rotation, Settings, pick_def
 
 use crate::capture::{CameraStatus, Capture, FrameSink, list_cameras};
 use crate::pipeline::{Outputs, process};
+use crate::recorder::{Recorder, videos_dir};
 use crate::vcam_link::VcamLink;
 
 const RETRY: Duration = Duration::from_secs(2);
@@ -22,16 +23,61 @@ pub struct Latest {
     pub seq: u64,
 }
 
+/// A recording in progress.
+pub struct Recording {
+    pub recorder: Recorder,
+    pub started: Instant,
+    pub path: PathBuf,
+}
+
 /// State shared between the window and the capture thread.
 pub struct Shared {
     pub settings: Mutex<Settings>,
     pub latest: Mutex<Option<Latest>>,
     pub ctx: OnceLock<egui::Context>,
+    pub recording: Mutex<Option<Recording>>,
+    /// Set by the capture thread when it had to stop a recording.
+    pub record_note: Mutex<Option<String>>,
 }
 
 impl Shared {
     pub fn settings(&self) -> Settings {
         self.settings.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Feed the recording, if any; stop it cleanly if the picture size changed.
+    fn record(&self, full: &Frame) {
+        let Ok(mut rec) = self.recording.lock() else {
+            return;
+        };
+        let Some(r) = rec.as_mut() else { return };
+        let ts = r.started.elapsed().as_nanos() as i64 / 100;
+        if r.recorder.push(full, ts).is_err() {
+            let done = rec.take().expect("checked above");
+            let msg = match done.recorder.finish() {
+                Ok(()) => format!(
+                    "Recording stopped (camera size changed). Saved {}",
+                    done.path.display()
+                ),
+                Err(e) => format!("Recording stopped: {e}"),
+            };
+            if let Ok(mut n) = self.record_note.lock() {
+                *n = Some(msg);
+            }
+        }
+    }
+
+    /// Stop and finish the recording, if any. Returns a message for the user.
+    pub fn stop_recording(&self) -> Option<String> {
+        let done = self.recording.lock().ok()?.take()?;
+        let dropped = done.recorder.dropped;
+        Some(match done.recorder.finish() {
+            Ok(()) if dropped > 0 => {
+                format!("Saved {} ({dropped} frames skipped)", done.path.display())
+            }
+            Ok(()) => format!("Saved {}", done.path.display()),
+            Err(e) => format!("Couldn't finish the recording: {e}"),
+        })
     }
 }
 
@@ -44,6 +90,7 @@ fn frame_sink(shared: Arc<Shared>) -> FrameSink {
     Box::new(move |frame: Frame| {
         process(&frame, &shared.settings(), &mut outputs);
         link.send(&outputs.vcam);
+        shared.record(&outputs.full);
         seq += 1;
         let latest = Latest {
             preview: Arc::new(outputs.preview.clone()),
@@ -80,6 +127,8 @@ impl FerroCamApp {
             settings: Mutex::new(settings),
             latest: Mutex::new(None),
             ctx: OnceLock::new(),
+            recording: Mutex::new(None),
+            record_note: Mutex::new(None),
         });
         let _ = shared.ctx.set(cc.egui_ctx.clone());
         FerroCamApp {
@@ -202,6 +251,41 @@ impl FerroCamApp {
         if ui.button("📷 Take photo").clicked() {
             self.take_photo();
         }
+        let started = self
+            .shared
+            .recording
+            .lock()
+            .ok()
+            .and_then(|r| r.as_ref().map(|r| r.started));
+        match started {
+            Some(t) => {
+                let secs = t.elapsed().as_secs();
+                if ui
+                    .button(format!(
+                        "⏹ Stop recording ({:02}:{:02})",
+                        secs / 60,
+                        secs % 60
+                    ))
+                    .clicked()
+                {
+                    self.note = self.shared.stop_recording().map(|m| (m, Instant::now()));
+                }
+            }
+            None => {
+                if ui.button("⏺ Record").clicked() {
+                    self.start_recording();
+                }
+            }
+        }
+        if let Some(msg) = self
+            .shared
+            .record_note
+            .lock()
+            .ok()
+            .and_then(|mut n| n.take())
+        {
+            self.note = Some((msg, Instant::now()));
+        }
         if let Some((text, at)) = &self.note {
             if at.elapsed() < Duration::from_secs(3) {
                 ui.label(text);
@@ -211,6 +295,32 @@ impl FerroCamApp {
 
     fn latest(&self) -> Option<Latest> {
         self.shared.latest.lock().ok().and_then(|l| l.clone())
+    }
+
+    fn start_recording(&mut self) {
+        let Some(l) = self.latest() else {
+            self.note = Some(("No picture yet".into(), Instant::now()));
+            return;
+        };
+        let dir = videos_dir();
+        let path = crate::photo::unique_path(&dir, chrono::Local::now().naive_local(), "mp4");
+        let result = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                Recorder::start(&path, l.full.width, l.full.height, 30).map_err(|e| e.message())
+            });
+        match result {
+            Ok(recorder) => {
+                if let Ok(mut r) = self.shared.recording.lock() {
+                    *r = Some(Recording {
+                        recorder,
+                        started: Instant::now(),
+                        path,
+                    });
+                }
+            }
+            Err(e) => self.note = Some((format!("Couldn't start recording: {e}"), Instant::now())),
+        }
     }
 
     fn take_photo(&mut self) {
@@ -289,5 +399,7 @@ impl eframe::App for FerroCamApp {
 impl Drop for FerroCamApp {
     fn drop(&mut self) {
         self.save_if_due(true);
+        // Finish any recording before the capture thread stops.
+        let _ = self.shared.stop_recording();
     }
 }

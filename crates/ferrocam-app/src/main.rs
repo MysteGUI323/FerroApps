@@ -6,6 +6,7 @@ mod capture;
 mod install;
 mod photo;
 mod pipeline;
+mod recorder;
 mod ui;
 mod vcam_link;
 

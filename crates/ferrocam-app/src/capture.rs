@@ -123,12 +123,12 @@ fn set(status: &Mutex<CameraStatus>, value: CameraStatus) {
 }
 
 /// COM (multithreaded) and Media Foundation for the current thread.
-struct MfSession {
+pub(crate) struct MfSession {
     com: bool,
 }
 
 impl MfSession {
-    fn start() -> MfSession {
+    pub(crate) fn start() -> MfSession {
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
