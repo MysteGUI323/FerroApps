@@ -67,7 +67,7 @@ unsafe fn validate(base: *const u8, len: usize) -> Result<(), ShmError> {
     if len < SHM_SIZE {
         return Err(ShmError::TooSmall);
     }
-    if (base as usize) % 8 != 0 {
+    if !(base as usize).is_multiple_of(8) {
         return Err(ShmError::Misaligned);
     }
     let get = |off: usize| unsafe { ptr::read_unaligned(base.add(off) as *const u32) };

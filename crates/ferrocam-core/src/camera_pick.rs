@@ -15,10 +15,10 @@ pub fn is_virtual(c: &CameraInfo) -> bool {
 
 /// The saved camera if it is present and physical, else the first physical one.
 pub fn pick_default_camera(cams: &[CameraInfo], saved_id: Option<&str>) -> Option<usize> {
-    if let Some(id) = saved_id {
-        if let Some(i) = cams.iter().position(|c| c.id == id && !is_virtual(c)) {
-            return Some(i);
-        }
+    if let Some(id) = saved_id
+        && let Some(i) = cams.iter().position(|c| c.id == id && !is_virtual(c))
+    {
+        return Some(i);
     }
     cams.iter().position(|c| !is_virtual(c))
 }

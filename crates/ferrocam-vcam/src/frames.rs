@@ -37,7 +37,7 @@ fn decode_placeholder() -> Option<Frame> {
         return None;
     }
     let mut data = img.into_raw();
-    for px in data.chunks_exact_mut(4) {
+    for px in data.as_chunks_mut::<4>().0 {
         px.swap(0, 2); // RGBA -> BGRA
     }
     Some(Frame {
@@ -49,7 +49,7 @@ fn decode_placeholder() -> Option<Frame> {
 
 fn dark_frame() -> Frame {
     let mut f = Frame::new(VCAM_WIDTH, VCAM_HEIGHT);
-    for px in f.data.chunks_exact_mut(4) {
+    for px in f.data.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[0x20, 0x20, 0x20, 0xFF]);
     }
     f
