@@ -70,6 +70,7 @@ pub struct FerroCamApp {
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
     dirty_since: Option<Instant>,
+    note: Option<(String, Instant)>,
 }
 
 impl FerroCamApp {
@@ -92,6 +93,7 @@ impl FerroCamApp {
             texture: None,
             shown_seq: 0,
             dirty_since: None,
+            note: None,
         }
     }
 
@@ -195,11 +197,39 @@ impl FerroCamApp {
             s.orientation = Orientation::default();
         }
         self.edit_settings(|cur| *cur = s);
+
+        ui.separator();
+        if ui.button("📷 Take photo").clicked() {
+            self.take_photo();
+        }
+        if let Some((text, at)) = &self.note {
+            if at.elapsed() < Duration::from_secs(3) {
+                ui.label(text);
+            }
+        }
+    }
+
+    fn latest(&self) -> Option<Latest> {
+        self.shared.latest.lock().ok().and_then(|l| l.clone())
+    }
+
+    fn take_photo(&mut self) {
+        let text = match self.latest() {
+            Some(l) => match crate::photo::save_png(
+                &l.full,
+                &crate::photo::pictures_dir(),
+                chrono::Local::now().naive_local(),
+            ) {
+                Ok(p) => format!("Saved {}", p.display()),
+                Err(e) => format!("Couldn't save the photo: {e}"),
+            },
+            None => "No picture yet".into(),
+        };
+        self.note = Some((text, Instant::now()));
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
-        let latest = self.shared.latest.lock().ok().and_then(|l| l.clone());
-        if let Some(l) = latest.filter(|l| l.seq != self.shown_seq) {
+        if let Some(l) = self.latest().filter(|l| l.seq != self.shown_seq) {
             self.shown_seq = l.seq;
             let mut rgba = l.preview.data.clone();
             for px in rgba.chunks_exact_mut(4) {

@@ -1110,6 +1110,7 @@ dependencies = [
  "eframe",
  "ferrocam-core",
  "image",
+ "tempfile",
  "windows 0.101.0",
 ]
 
