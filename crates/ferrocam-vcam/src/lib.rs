@@ -32,7 +32,7 @@ use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR};
 
 /// `{8D32DAE0-2D41-434D-A543-69DBA794FFFF}`
 pub const CLSID_FERROCAM: GUID = GUID::from_u128(0x8D32DAE0_2D41_434D_A543_69DBA794FFFF);
-pub const CLSID_FERROCAM_STR: &str = "{8D32DAE0-2D41-434D-A543-69DBA794FFFF}";
+pub const CLSID_FERROCAM_STR: &str = ferrocam_core::VCAM_CLSID_STR;
 
 static MODULE: AtomicUsize = AtomicUsize::new(0);
 
