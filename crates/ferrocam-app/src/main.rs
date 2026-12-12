@@ -7,12 +7,15 @@ mod install;
 mod photo;
 mod pipeline;
 mod recorder;
+mod tray;
 mod ui;
 mod vcam_link;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Run,
+    /// Started by Windows at sign-in: begin hidden in the tray.
+    RunHidden,
     Install,
     Uninstall,
 }
@@ -22,6 +25,7 @@ pub fn parse_args(args: &[String]) -> Mode {
     match args.first().map(String::as_str) {
         Some("--install") => Mode::Install,
         Some("--uninstall") => Mode::Uninstall,
+        Some("--tray") => Mode::RunHidden,
         _ => Mode::Run,
     }
 }
@@ -42,6 +46,29 @@ fn already_running() -> bool {
     handle.is_ok() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS
 }
 
+/// A second launch brings the running FerroCam window forward instead.
+fn show_existing_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    unsafe {
+        if let Ok(h) = FindWindowW(None, windows::core::w!("FerroCam")) {
+            let _ = ShowWindow(h, SW_SHOW);
+            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
+    let (rgba, size) = tray::icon_rgba();
+    std::sync::Arc::new(eframe::egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
@@ -51,14 +78,17 @@ fn main() {
             let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
             std::process::exit(install::run(mode))
         }
-        Mode::Run => {
+        mode @ (Mode::Run | Mode::RunHidden) => {
             if already_running() {
+                show_existing_window();
                 return;
             }
             let options = eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()
                     .with_title("FerroCam")
-                    .with_inner_size([1100.0, 680.0]),
+                    .with_inner_size([1100.0, 680.0])
+                    .with_visible(mode == Mode::Run)
+                    .with_icon(app_icon()),
                 ..Default::default()
             };
             let path = settings_path();
@@ -85,5 +115,6 @@ mod tests {
         assert_eq!(parse_args(&args(&["--install"])), Mode::Install);
         assert_eq!(parse_args(&args(&["--uninstall"])), Mode::Uninstall);
         assert_eq!(parse_args(&args(&["--bogus"])), Mode::Run);
+        assert_eq!(parse_args(&args(&["--tray"])), Mode::RunHidden);
     }
 }

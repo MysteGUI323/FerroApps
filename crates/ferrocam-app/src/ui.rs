@@ -118,6 +118,7 @@ pub struct FerroCamApp {
     shown_seq: u64,
     dirty_since: Option<Instant>,
     note: Option<(String, Instant)>,
+    _tray: Option<tray_icon::TrayIcon>,
 }
 
 impl FerroCamApp {
@@ -131,6 +132,15 @@ impl FerroCamApp {
             record_note: Mutex::new(None),
         });
         let _ = shared.ctx.set(cc.egui_ctx.clone());
+        let hwnd = window_handle(cc);
+        let tray = hwnd.and_then(|h| {
+            crate::tray::create(
+                h,
+                cc.egui_ctx.clone(),
+                shared.clone(),
+                settings_path.clone(),
+            )
+        });
         FerroCamApp {
             shared,
             settings_path,
@@ -143,6 +153,7 @@ impl FerroCamApp {
             shown_seq: 0,
             dirty_since: None,
             note: None,
+            _tray: tray,
         }
     }
 
@@ -384,8 +395,24 @@ impl FerroCamApp {
     }
 }
 
+/// The native window handle, for the tray to show the window again.
+fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
 impl eframe::App for FerroCamApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Closing the window hides it to the tray; Quit is in the tray menu.
+        if self._tray.is_some() && ui.ctx().input(|i| i.viewport().close_requested()) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         self.ensure_capture();
         egui::Panel::left("controls")
             .resizable(false)
