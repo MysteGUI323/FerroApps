@@ -340,9 +340,13 @@ impl MediaStream_Impl {
         }
         let inner: &mut StreamInner = &mut g.0;
         let link = inner.link.as_ref();
+        let now_ft = filetime_now();
         let frame = inner
             .picker
-            .pick(|dst| link.and_then(|l| l.read(dst)), filetime_now());
+            .pick(|dst| link.and_then(|l| l.read(dst)), now_ft);
+        if let Some(l) = link {
+            l.mark_read(now_ft); // heartbeat: someone is watching
+        }
         write_sample(&sample, &inner.format, frame, &mut inner.nv12)?;
 
         unsafe {

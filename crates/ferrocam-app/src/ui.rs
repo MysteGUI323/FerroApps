@@ -5,14 +5,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use ferrocam_core::{CameraInfo, Frame, Orientation, Rotation, Settings, pick_default_camera};
+use ferrocam_core::{CameraInfo, Frame, Orientation, Rotation, Settings};
 
-use crate::capture::{CameraStatus, Capture, FrameSink, list_cameras};
+use crate::capture::{CameraStatus, Capture, FrameSink, Target, list_cameras};
 use crate::pipeline::{Outputs, process};
 use crate::recorder::{Recorder, videos_dir};
 use crate::vcam_link::VcamLink;
 
-const RETRY: Duration = Duration::from_secs(2);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 
 /// The newest processed frame, published by the capture thread.
@@ -112,17 +111,22 @@ pub struct FerroCamApp {
     capture: Option<Capture>,
     cameras: Vec<CameraInfo>,
     selected: Option<usize>,
-    open_error: Option<String>,
-    next_retry: Instant,
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
     dirty_since: Option<Instant>,
     note: Option<(String, Instant)>,
     _tray: Option<tray_icon::TrayIcon>,
+    /// Until when a window started with --tray keeps being re-hidden.
+    hide_until: Option<Instant>,
+    hwnd: Option<isize>,
 }
 
 impl FerroCamApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings_path: PathBuf) -> FerroCamApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings_path: PathBuf,
+        start_hidden: bool,
+    ) -> FerroCamApp {
         let settings = Settings::load(&settings_path);
         let shared = Arc::new(Shared {
             settings: Mutex::new(settings),
@@ -132,6 +136,13 @@ impl FerroCamApp {
             record_note: Mutex::new(None),
         });
         let _ = shared.ctx.set(cc.egui_ctx.clone());
+        // Open the camera now, on its own thread: this must not depend on
+        // ui(), which does not run while the window is hidden (--tray start).
+        let saved = shared.settings().camera_id;
+        let capture = Some(Capture::start(
+            Target::Auto(saved),
+            frame_sink(shared.clone()),
+        ));
         let hwnd = window_handle(cc);
         let tray = hwnd.and_then(|h| {
             crate::tray::create(
@@ -144,46 +155,39 @@ impl FerroCamApp {
         FerroCamApp {
             shared,
             settings_path,
-            capture: None,
-            cameras: Vec::new(),
+            capture,
+            cameras: list_cameras().unwrap_or_default(),
             selected: None,
-            open_error: None,
-            next_retry: Instant::now(),
             texture: None,
             shown_seq: 0,
             dirty_since: None,
             note: None,
+            // Without a tray icon there would be no way back, so stay visible.
+            hide_until: (start_hidden && tray.is_some())
+                .then(|| Instant::now() + Duration::from_secs(2)),
+            hwnd,
             _tray: tray,
         }
     }
 
-    /// Open the saved (or first) camera; retried every 2 s while none is open.
-    fn ensure_capture(&mut self) {
-        if self.capture.is_some() || Instant::now() < self.next_retry {
-            return;
-        }
-        self.next_retry = Instant::now() + RETRY;
-        self.cameras = list_cameras().unwrap_or_default();
-        let saved = self.shared.settings().camera_id;
-        self.selected = pick_default_camera(&self.cameras, saved.as_deref());
-        self.open_selected();
-    }
-
-    fn open_selected(&mut self) {
-        self.capture = None; // stop the old capture thread first
-        let Some(cam) = self.selected.and_then(|i| self.cameras.get(i)).cloned() else {
-            self.open_error =
-                Some("No camera found. Plug one in and FerroCam will pick it up.".into());
+    /// Keep the dropdown and saved camera in step with what the capture
+    /// thread actually opened.
+    fn sync_camera(&mut self) {
+        let Some(id) = self.capture.as_ref().and_then(Capture::current_id) else {
             return;
         };
-        match Capture::start(&cam.id, frame_sink(self.shared.clone())) {
-            Ok(c) => {
-                self.capture = Some(c);
-                self.open_error = None;
-                self.edit_settings(|s| s.camera_id = Some(cam.id.clone()));
-            }
-            Err(e) => self.open_error = Some(e),
+        self.selected = self.cameras.iter().position(|c| c.id == id);
+        if self.shared.settings().camera_id.as_deref() != Some(id.as_str()) {
+            self.edit_settings(|s| s.camera_id = Some(id));
         }
+    }
+
+    fn switch_camera(&mut self, id: String) {
+        self.capture = None; // release the old camera first
+        self.capture = Some(Capture::start(
+            Target::Exact(id),
+            frame_sink(self.shared.clone()),
+        ));
     }
 
     fn edit_settings(&mut self, f: impl FnOnce(&mut Settings)) {
@@ -214,7 +218,7 @@ impl FerroCamApp {
             .and_then(|i| self.cameras.get(i))
             .map(|c| c.name.clone());
         let mut choice = self.selected;
-        egui::ComboBox::from_label("Camera")
+        let combo = egui::ComboBox::from_label("Camera")
             .selected_text(current.unwrap_or_else(|| "None".into()))
             .show_ui(ui, |ui| {
                 for (i, cam) in self.cameras.iter().enumerate() {
@@ -223,9 +227,14 @@ impl FerroCamApp {
                     }
                 }
             });
+        if combo.response.clicked() {
+            self.cameras = list_cameras().unwrap_or_default(); // pick up newly plugged cameras
+        }
         if choice != self.selected {
-            self.selected = choice;
-            self.open_selected();
+            if let Some(cam) = choice.and_then(|i| self.cameras.get(i)).cloned() {
+                self.selected = choice;
+                self.switch_camera(cam.id);
+            }
         }
         ui.separator();
 
@@ -372,9 +381,8 @@ impl FerroCamApp {
             }
         }
 
-        let message = match (&self.open_error, self.capture.as_ref().map(Capture::status)) {
-            (Some(e), _) => Some(e.clone()),
-            (None, Some(CameraStatus::Unavailable(e))) => Some(e),
+        let message = match self.capture.as_ref().map(Capture::status) {
+            Some(CameraStatus::Unavailable(e)) => Some(e),
             _ => None,
         };
         ui.centered_and_justified(|ui| {
@@ -406,6 +414,16 @@ fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
 
 impl eframe::App for FerroCamApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // eframe shows the window after its first frames even when it was
+        // created hidden, so a --tray start keeps hiding it for 2 seconds.
+        if let (Some(until), Some(hwnd)) = (self.hide_until, self.hwnd) {
+            if Instant::now() < until {
+                crate::tray::hide_window(hwnd);
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            } else {
+                self.hide_until = None;
+            }
+        }
         // Closing the window hides it to the tray; Quit is in the tray menu.
         if self._tray.is_some() && ui.ctx().input(|i| i.viewport().close_requested()) {
             ui.ctx()
@@ -413,7 +431,7 @@ impl eframe::App for FerroCamApp {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        self.ensure_capture();
+        self.sync_camera();
         egui::Panel::left("controls")
             .resizable(false)
             .show(ui, |ui| self.controls(ui));

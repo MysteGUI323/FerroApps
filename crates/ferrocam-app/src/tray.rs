@@ -115,6 +115,17 @@ pub fn show_window(hwnd: isize, ctx: &eframe::egui::Context) {
     ctx.request_repaint();
 }
 
+/// Hide the window if it is showing (Win32, see `show_window`).
+pub fn hide_window(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE};
+    unsafe {
+        let h = HWND(hwnd as *mut _);
+        if IsWindowVisible(h).as_bool() {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+    }
+}
+
 /// Create the tray icon and route its menu to the window and app.
 pub fn create(
     hwnd: isize,

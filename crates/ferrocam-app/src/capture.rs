@@ -1,11 +1,11 @@
 //! Webcam capture with Media Foundation's Source Reader on its own thread.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ferrocam_core::{CameraInfo, Frame};
+use ferrocam_core::{CameraInfo, Frame, pick_default_camera};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -18,9 +18,20 @@ const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CameraStatus {
+    Starting,
     Running,
     /// No camera, unplugged, or held exclusively by another app.
     Unavailable(String),
+}
+
+/// Which camera to open.
+#[derive(Clone, Debug)]
+pub enum Target {
+    /// The saved camera if present, else the first physical one (re-checked on
+    /// every retry, so a camera plugged in later is picked up).
+    Auto(Option<String>),
+    /// Exactly this camera (the user picked it).
+    Exact(String),
 }
 
 /// Receives each captured frame on the capture thread.
@@ -29,39 +40,42 @@ pub type FrameSink = Box<dyn FnMut(Frame) + Send>;
 pub struct Capture {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<CameraStatus>>,
+    current: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Capture {
-    /// Open the camera with symbolic link `id` and stream frames into `sink`.
-    /// Fails if the camera cannot be opened now; later failures show up in
-    /// `status()` while the thread retries every 2 seconds.
-    pub fn start(id: &str, mut sink: FrameSink) -> Result<Capture, String> {
+    /// Start a capture thread that opens `target`, streams frames into `sink`,
+    /// and on any failure (busy, unplugged, privacy switch, no camera) reports
+    /// it in `status()` and retries every 2 seconds. Runs whether or not the
+    /// window is visible.
+    pub fn start(target: Target, mut sink: FrameSink) -> Capture {
         let stop = Arc::new(AtomicBool::new(false));
-        let status = Arc::new(Mutex::new(CameraStatus::Running));
-        let (tx, rx) = mpsc::sync_channel(1);
-        let (id, stop2, status2) = (id.to_string(), stop.clone(), status.clone());
+        let status = Arc::new(Mutex::new(CameraStatus::Starting));
+        let current = Arc::new(Mutex::new(None));
+        let (stop2, status2, current2) = (stop.clone(), status.clone(), current.clone());
         let thread = std::thread::Builder::new()
             .name("ferrocam-capture".into())
             .spawn(move || {
                 let _mf = MfSession::start();
-                let mut reader = match Reader::open(&id) {
-                    Ok(r) => {
-                        let _ = tx.send(Ok(()));
-                        Some(r)
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        return;
-                    }
-                };
+                let mut reader: Option<Reader> = None;
                 let mut retry_at = Instant::now();
                 while !stop2.load(Ordering::Relaxed) {
                     let Some(r) = reader.as_mut() else {
-                        std::thread::sleep(Duration::from_millis(100));
-                        if Instant::now() >= retry_at {
-                            retry_at = Instant::now() + RETRY;
-                            reader = Reader::open(&id).ok();
+                        if Instant::now() < retry_at {
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        retry_at = Instant::now() + RETRY;
+                        match open_target(&target) {
+                            Ok((r, id)) => {
+                                reader = Some(r);
+                                put(&current2, Some(id));
+                            }
+                            Err(msg) => {
+                                set(&status2, CameraStatus::Unavailable(msg));
+                                put(&current2, None);
+                            }
                         }
                         continue;
                     };
@@ -74,7 +88,10 @@ impl Capture {
                         Err(e) => {
                             set(
                                 &status2,
-                                CameraStatus::Unavailable(format!("Camera stopped: {e}")),
+                                CameraStatus::Unavailable(format!(
+                                    "Camera stopped: {}",
+                                    e.message()
+                                )),
                             );
                             reader = None;
                             retry_at = Instant::now() + RETRY;
@@ -82,18 +99,12 @@ impl Capture {
                     }
                 }
             })
-            .map_err(|e| e.to_string())?;
-        match rx.recv() {
-            Ok(Ok(())) => Ok(Capture {
-                stop,
-                status,
-                thread: Some(thread),
-            }),
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                Err(e)
-            }
-            Err(_) => Err("capture thread ended unexpectedly".into()),
+            .ok();
+        Capture {
+            stop,
+            status,
+            current,
+            thread,
         }
     }
 
@@ -101,7 +112,12 @@ impl Capture {
         self.status
             .lock()
             .map(|s| s.clone())
-            .unwrap_or(CameraStatus::Running)
+            .unwrap_or(CameraStatus::Starting)
+    }
+
+    /// The camera currently open, if any.
+    pub fn current_id(&self) -> Option<String> {
+        self.current.lock().ok().and_then(|c| c.clone())
     }
 }
 
@@ -111,6 +127,26 @@ impl Drop for Capture {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+fn open_target(target: &Target) -> Result<(Reader, String), String> {
+    let id = match target {
+        Target::Exact(id) => id.clone(),
+        Target::Auto(preferred) => {
+            let cams =
+                list_cameras().map_err(|e| format!("Can't list cameras: {}", e.message()))?;
+            let i = pick_default_camera(&cams, preferred.as_deref())
+                .ok_or("No camera found. Plug one in and FerroCam will pick it up.")?;
+            cams[i].id.clone()
+        }
+    };
+    Reader::open(&id).map(|r| (r, id))
+}
+
+fn put(slot: &Mutex<Option<String>>, value: Option<String>) {
+    if let Ok(mut s) = slot.lock() {
+        *s = value;
     }
 }
 
@@ -326,8 +362,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_bad_id_is_error() {
-        assert!(Capture::start("not-a-real-device", Box::new(|_| {})).is_err());
+    fn missing_camera_reports_unavailable_and_keeps_trying() {
+        // Opening never fails up front: the thread retries and reports status.
+        let cap = Capture::start(Target::Exact("not-a-real-device".into()), Box::new(|_| {}));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(cap.status(), CameraStatus::Unavailable(_)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            matches!(cap.status(), CameraStatus::Unavailable(_)),
+            "{:?}",
+            cap.status()
+        );
+        assert_eq!(cap.current_id(), None);
+    }
+
+    #[test]
+    fn dropping_a_retrying_capture_returns_promptly() {
+        let cap = Capture::start(Target::Exact("not-a-real-device".into()), Box::new(|_| {}));
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        drop(cap);
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "drop took {:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

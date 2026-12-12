@@ -3,7 +3,8 @@
 //!
 //! Layout: 64-byte header at offset 0, then 1280x720 BGRA pixels.
 //! Header: magic u32 @0, version u32 @4, width u32 @8, height u32 @12,
-//! seq u64 @16 (odd while writing, 0 = never written), timestamp_100ns u64 @24.
+//! seq u64 @16 (odd while writing, 0 = never written), timestamp_100ns u64 @24,
+//! reader_ts u64 @32 (the media source's heartbeat: when it last served a sample).
 //! Timestamps are 100 ns ticks since 1601 (GetSystemTimePreciseAsFileTime).
 
 use std::marker::PhantomData;
@@ -33,6 +34,10 @@ const OFF_WIDTH: usize = 8;
 const OFF_HEIGHT: usize = 12;
 const OFF_SEQ: usize = 16;
 const OFF_TS: usize = 24;
+const OFF_READER_TS: usize = 32;
+
+/// A reader counts as active if it served a sample within the last 2 seconds.
+pub const READER_ACTIVE_100NS: u64 = 20_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShmError {
@@ -142,6 +147,15 @@ impl<'a> FrameWriter<'a> {
     }
 }
 
+impl FrameWriter<'_> {
+    /// True if the virtual camera served a sample in the last 2 seconds,
+    /// i.e. some app (Discord) is watching FerroCam right now.
+    pub fn reader_active(&self, now_100ns: u64) -> bool {
+        let t = unsafe { atomic(self.base, OFF_READER_TS) }.load(Ordering::Relaxed);
+        t != 0 && now_100ns.saturating_sub(t) <= READER_ACTIVE_100NS
+    }
+}
+
 // SAFETY: a FrameWriter only touches the region through atomics and raw copies;
 // the single-writer rule is part of `from_raw`'s contract, not thread affinity.
 unsafe impl Send for FrameWriter<'_> {}
@@ -205,6 +219,11 @@ impl<'a> FrameReader<'a> {
                 }
             }
         }
+    }
+
+    /// Record that a sample was just served (the reader heartbeat).
+    pub fn mark_read(&self, now_100ns: u64) {
+        unsafe { atomic(self.base, OFF_READER_TS) }.store(now_100ns, Ordering::Relaxed);
     }
 
     /// Word-wise relaxed atomic loads, mirroring the writer.
@@ -477,5 +496,35 @@ mod tests {
     fn now_100ns_uses_the_filetime_epoch() {
         // 2026-01-01T00:00:00Z in 100 ns ticks since 1601-01-01.
         assert!(now_100ns() > 134_116_992_000_000_000);
+    }
+
+    #[test]
+    fn reader_heartbeat_marks_reader_active() {
+        let mut r = region();
+        init_region(bytes(&mut r));
+        let base = r.as_mut_ptr() as *mut u8;
+        let writer = unsafe { FrameWriter::from_raw(base, SHM_SIZE) }.unwrap();
+        assert!(!writer.reader_active(50_000_000), "no reader yet");
+        let reader = unsafe { FrameReader::from_raw(base, SHM_SIZE) }.unwrap();
+        reader.mark_read(40_000_000);
+        assert!(writer.reader_active(40_000_000 + 19_999_999));
+        assert!(
+            !writer.reader_active(40_000_000 + 20_000_001),
+            "older than 2 s is inactive"
+        );
+    }
+
+    #[test]
+    fn heartbeat_does_not_disturb_frames() {
+        let mut r = region();
+        init_region(bytes(&mut r));
+        let base = r.as_mut_ptr() as *mut u8;
+        let mut writer = unsafe { FrameWriter::from_raw(base, SHM_SIZE) }.unwrap();
+        writer.write(&vcam_frame(9), 7);
+        let reader = unsafe { FrameReader::from_raw(base, SHM_SIZE) }.unwrap();
+        reader.mark_read(123);
+        let mut buf = vec![0u8; SHM_PIXELS_SIZE];
+        assert_eq!(reader.read_into(&mut buf), Some(7));
+        assert_eq!(buf, vcam_frame(9).data);
     }
 }

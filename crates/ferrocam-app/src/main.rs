@@ -95,7 +95,13 @@ fn main() {
             let _ = eframe::run_native(
                 "FerroCam",
                 options,
-                Box::new(move |cc| Ok(Box::new(ui::FerroCamApp::new(cc, path)))),
+                Box::new(move |cc| {
+                    Ok(Box::new(ui::FerroCamApp::new(
+                        cc,
+                        path,
+                        mode == Mode::RunHidden,
+                    )))
+                }),
             );
         }
     }

@@ -81,6 +81,16 @@ impl Link {
     }
 }
 
+impl Link {
+    /// Tell the app someone is watching (see `FrameReader::mark_read`).
+    pub fn mark_read(&self, now_100ns: u64) {
+        if let Ok(reader) = unsafe { FrameReader::from_raw(self.view.Value as *const u8, SHM_SIZE) }
+        {
+            reader.mark_read(now_100ns);
+        }
+    }
+}
+
 impl Drop for Link {
     fn drop(&mut self) {
         unsafe {
