@@ -233,6 +233,17 @@ impl<'a> FrameReader<'a> {
 unsafe impl Send for FrameReader<'_> {}
 unsafe impl Sync for FrameReader<'_> {}
 
+/// Wall-clock time in 100 ns ticks since 1601 (the FILETIME epoch), the clock
+/// both sides use for `timestamp_100ns`. On Windows `SystemTime` reads
+/// `GetSystemTimePreciseAsFileTime`, matching the media source.
+pub fn now_100ns() -> u64 {
+    const UNIX_TO_FILETIME_SECS: u64 = 11_644_473_600;
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (d.as_secs() + UNIX_TO_FILETIME_SECS) * 10_000_000 + u64::from(d.subsec_nanos() / 100)
+}
+
 /// True if no frame was ever written (`last == 0`) or the last one is older
 /// than one second. A clock that steps backwards counts as fresh.
 pub fn is_stale(last_100ns: u64, now_100ns: u64) -> bool {
@@ -460,5 +471,11 @@ mod tests {
             got * 100 >= tries * 98,
             "only {got} of {tries} reads succeeded"
         );
+    }
+
+    #[test]
+    fn now_100ns_uses_the_filetime_epoch() {
+        // 2026-01-01T00:00:00Z in 100 ns ticks since 1601-01-01.
+        assert!(now_100ns() > 134_116_992_000_000_000);
     }
 }
