@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["crates/ferrocam-core", "crates/ferrocam-vcam", "crates/ferrocam-app"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+ferrocam-core = { path = "crates/ferrocam-core" }
+serde = { version = "1", features = ["derive"] }

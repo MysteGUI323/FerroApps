@@ -1,0 +1,12 @@
+[package]
+name = "ferrocam-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "FerroCam"
+path = "src/main.rs"
+
+[dependencies]
+ferrocam-core = { workspace = true }
