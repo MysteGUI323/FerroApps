@@ -10,3 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 ferrocam-core = { path = "crates/ferrocam-core" }
 serde = { version = "1", features = ["derive"] }
+
+# The shared-memory copy and transforms run per frame; keep them fast in dev builds too.
+[profile.dev.package.ferrocam-core]
+opt-level = 3

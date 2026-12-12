@@ -9,10 +9,13 @@ pub fn nv12_len(width: u32, height: u32) -> usize {
 }
 
 /// Convert BGRA to NV12 (BT.601, limited range). Chroma is the average of each
-/// 2x2 block. `dst` must be at least `nv12_len` bytes.
+/// 2x2 block. Does nothing if `dst` is shorter than `nv12_len` (it never panics,
+/// because it runs inside the camera service). Odd widths produce a packed layout
+/// that is not valid NV12; only even sizes (1280x720) are used.
 pub fn bgra_to_nv12(src: &Frame, dst: &mut [u8]) {
     let (w, h) = (src.width as usize, src.height as usize);
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || dst.len() < nv12_len(src.width, src.height) || src.data.len() < w * h * 4
+    {
         return;
     }
     let px = |x: usize, y: usize| {
@@ -85,5 +88,47 @@ mod tests {
     #[test]
     fn nv12_red_respects_bgra_order() {
         assert_eq!(nv12(&solid(0, 0, 255)), [82, 82, 82, 82, 90, 240]);
+    }
+
+    #[test]
+    fn nv12_quadrants_index_planes() {
+        // 4x4: TL black, TR white, BL red, BR blue.
+        let mut f = Frame::new(4, 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let c = match (x / 2, y / 2) {
+                    (0, 0) => [0, 0, 0],
+                    (1, 0) => [255, 255, 255],
+                    (0, 1) => [0, 0, 255],
+                    _ => [255, 0, 0],
+                };
+                let i = (y * 4 + x) * 4;
+                f.data[i..i + 3].copy_from_slice(&c);
+            }
+        }
+        let out = nv12(&f);
+        assert_eq!(
+            &out[0..16],
+            &[
+                16, 16, 235, 235, 16, 16, 235, 235, 82, 82, 41, 41, 82, 82, 41, 41
+            ]
+        );
+        assert_eq!(&out[16..24], &[128, 128, 128, 128, 90, 240, 240, 110]);
+    }
+
+    #[test]
+    fn nv12_chroma_is_rounded_block_average() {
+        // Two red and two black pixels average to R = 128.
+        let mut f = solid(0, 0, 0);
+        f.data[2] = 255;
+        f.data[6] = 255;
+        assert_eq!(&nv12(&f)[4..6], &[109, 184]);
+    }
+
+    #[test]
+    fn nv12_short_destination_is_a_no_op() {
+        let mut dst = vec![7u8; 5];
+        bgra_to_nv12(&solid(0, 0, 0), &mut dst);
+        assert_eq!(dst, [7; 5]);
     }
 }

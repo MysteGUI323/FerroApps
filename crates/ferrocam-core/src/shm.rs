@@ -9,6 +9,7 @@
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::time::{Duration, Instant};
 
 use crate::frame::Frame;
 
@@ -121,19 +122,29 @@ impl<'a> FrameWriter<'a> {
             let seq = atomic(self.base, OFF_SEQ);
             let s = seq.load(Ordering::Relaxed);
             // Next odd value; also recovers from a writer that died mid-write.
-            let writing = if s % 2 == 0 { s + 1 } else { s + 2 };
+            let writing = if s % 2 == 0 {
+                s.wrapping_add(1)
+            } else {
+                s.wrapping_add(2)
+            };
             seq.store(writing, Ordering::Relaxed);
             fence(Ordering::Release);
-            ptr::copy_nonoverlapping(
-                f.data.as_ptr(),
-                self.base.add(SHM_HEADER_SIZE),
-                SHM_PIXELS_SIZE,
-            );
+            // Word-wise relaxed atomic stores: the reader may be copying at the
+            // same time from another process, and this keeps that defined.
+            let src = f.data.as_ptr();
+            for i in 0..SHM_PIXELS_SIZE / 8 {
+                let v = ptr::read_unaligned(src.add(i * 8) as *const u64);
+                atomic(self.base, SHM_HEADER_SIZE + i * 8).store(v, Ordering::Relaxed);
+            }
             atomic(self.base, OFF_TS).store(timestamp_100ns, Ordering::Relaxed);
-            seq.store(writing + 1, Ordering::Release);
+            seq.store(writing.wrapping_add(1), Ordering::Release);
         }
     }
 }
+
+// SAFETY: a FrameWriter only touches the region through atomics and raw copies;
+// the single-writer rule is part of `from_raw`'s contract, not thread affinity.
+unsafe impl Send for FrameWriter<'_> {}
 
 /// A reader (the virtual camera media source).
 pub struct FrameReader<'a> {
@@ -159,23 +170,68 @@ impl<'a> FrameReader<'a> {
     }
 
     /// Copy the latest frame into `dst` (up to 1280x720x4 bytes) and return its
-    /// timestamp, or `None` if nothing was written yet or a write raced the copy.
+    /// timestamp. Returns `None` if nothing was ever written, or if the writer
+    /// kept the frame busy past a short budget (about 2 ms, at most 3 copies).
+    /// After `None`, `dst` may hold a partial frame: copy into a scratch buffer
+    /// if the previous good frame must survive.
     pub fn read_into(&self, dst: &mut [u8]) -> Option<u64> {
+        const BUDGET: Duration = Duration::from_millis(2);
+        const MAX_COPIES: u32 = 3;
+        let start = Instant::now();
+        let mut copies = 0;
         unsafe {
             let seq = atomic(self.base, OFF_SEQ);
-            let s1 = seq.load(Ordering::Acquire);
-            if s1 == 0 || s1 % 2 == 1 {
-                return None;
+            loop {
+                let s1 = seq.load(Ordering::Acquire);
+                if s1 == 0 {
+                    return None;
+                }
+                if s1 % 2 == 1 {
+                    if start.elapsed() >= BUDGET {
+                        return None;
+                    }
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let ts = atomic(self.base, OFF_TS).load(Ordering::Relaxed);
+                self.copy_pixels(dst);
+                fence(Ordering::Acquire);
+                if seq.load(Ordering::Relaxed) == s1 {
+                    return Some(ts);
+                }
+                copies += 1;
+                if copies >= MAX_COPIES || start.elapsed() >= BUDGET {
+                    return None;
+                }
             }
-            let ts = atomic(self.base, OFF_TS).load(Ordering::Relaxed);
-            let n = dst.len().min(SHM_PIXELS_SIZE);
-            ptr::copy_nonoverlapping(self.base.add(SHM_HEADER_SIZE), dst.as_mut_ptr(), n);
-            fence(Ordering::Acquire);
-            let s2 = seq.load(Ordering::Relaxed);
-            (s1 == s2).then_some(ts)
+        }
+    }
+
+    /// Word-wise relaxed atomic loads, mirroring the writer.
+    unsafe fn copy_pixels(&self, dst: &mut [u8]) {
+        let n = dst.len().min(SHM_PIXELS_SIZE);
+        let out = dst.as_mut_ptr();
+        unsafe {
+            for i in 0..n / 8 {
+                let v = atomic(self.base, SHM_HEADER_SIZE + i * 8).load(Ordering::Relaxed);
+                ptr::write_unaligned(out.add(i * 8) as *mut u64, v);
+            }
+            let rest = n % 8;
+            if rest > 0 {
+                let i = n / 8;
+                let v = atomic(self.base, SHM_HEADER_SIZE + i * 8)
+                    .load(Ordering::Relaxed)
+                    .to_ne_bytes();
+                ptr::copy_nonoverlapping(v.as_ptr(), out.add(i * 8), rest);
+            }
         }
     }
 }
+
+// SAFETY: `read_into(&self)` only performs atomic loads and copies out of the
+// region; several threads may read concurrently.
+unsafe impl Send for FrameReader<'_> {}
+unsafe impl Sync for FrameReader<'_> {}
 
 /// True if no frame was ever written (`last == 0`) or the last one is older
 /// than one second. A clock that steps backwards counts as fresh.
@@ -311,7 +367,6 @@ mod tests {
     fn misaligned_region_rejected() {
         let mut r = vec![0u64; SHM_SIZE / 8 + 1];
         let b = bytes(&mut r);
-        init_region(&mut b[8..]);
         assert!(matches!(
             FrameReader::new(&b[1..SHM_SIZE + 1]),
             Err(ShmError::Misaligned)
@@ -324,5 +379,86 @@ mod tests {
         assert!(!is_stale(100, 100 + 9_999_999));
         assert!(is_stale(100, 100 + 10_000_001));
         assert!(!is_stale(500, 400), "a clock step backwards is not stale");
+    }
+
+    #[test]
+    fn write_after_crashed_writer_recovers() {
+        let mut r = region();
+        init_region(bytes(&mut r));
+        bytes(&mut r)[16..24].copy_from_slice(&3u64.to_le_bytes());
+        FrameWriter::new(bytes(&mut r))
+            .unwrap()
+            .write(&vcam_frame(4), 77);
+        let mut buf = vec![0u8; SHM_PIXELS_SIZE];
+        assert_eq!(
+            FrameReader::new(bytes(&mut r)).unwrap().read_into(&mut buf),
+            Some(77)
+        );
+        assert_eq!(buf, vcam_frame(4).data);
+    }
+
+    #[test]
+    fn header_size_mismatch_is_bad_version() {
+        let mut r = region();
+        init_region(bytes(&mut r));
+        bytes(&mut r)[8..12].copy_from_slice(&640u32.to_le_bytes());
+        assert!(matches!(
+            FrameReader::new(bytes(&mut r)),
+            Err(ShmError::BadVersion)
+        ));
+    }
+
+    #[test]
+    fn seq_near_max_does_not_panic() {
+        let mut r = region();
+        init_region(bytes(&mut r));
+        bytes(&mut r)[16..24].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        FrameWriter::new(bytes(&mut r))
+            .unwrap()
+            .write(&vcam_frame(1), 5);
+    }
+
+    /// A reader running alongside a 1 kHz writer must almost always get a
+    /// frame, and every frame it gets must match its timestamp.
+    #[test]
+    fn concurrent_reader_sees_consistent_frames() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut r = region();
+        init_region(bytes(&mut r));
+        let base = r.as_mut_ptr() as *mut u8;
+        let writer = unsafe { FrameWriter::from_raw(base, SHM_SIZE) }.unwrap();
+        let reader = unsafe { FrameReader::from_raw(base, SHM_SIZE) }.unwrap();
+        let done = AtomicBool::new(false);
+        let (mut got, mut tries) = (0u32, 0u32);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut writer = writer;
+                for k in 1..=200u64 {
+                    let mut f = Frame::new(VCAM_WIDTH, VCAM_HEIGHT);
+                    f.data.fill(k as u8);
+                    writer.write(&f, k);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                done.store(true, Ordering::Release);
+            });
+            let mut buf = vec![0u8; SHM_PIXELS_SIZE];
+            // Steady state only: wait for the first published frame.
+            while reader.read_into(&mut buf).is_none() && !done.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            while !done.load(Ordering::Acquire) {
+                tries += 1;
+                if let Some(ts) = reader.read_into(&mut buf) {
+                    got += 1;
+                    let want = ts as u8;
+                    assert!(buf.iter().all(|&b| b == want), "torn frame for ts {ts}");
+                }
+            }
+        });
+        assert!(tries > 50, "reader barely ran ({tries} tries)");
+        assert!(
+            got * 100 >= tries * 98,
+            "only {got} of {tries} reads succeeded"
+        );
     }
 }
