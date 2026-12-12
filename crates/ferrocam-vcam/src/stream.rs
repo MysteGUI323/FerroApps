@@ -1,7 +1,7 @@
 //! The virtual camera's single video stream.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::AtomicI64;
 use std::time::{Duration, Instant};
 
 use ferrocam_core::Frame;
@@ -17,9 +17,10 @@ use windows::core::{ComObject, Error, GUID, IUnknown, Interface, Ref, Result, im
 use crate::attrs::{attr_call, attr_out, delegate_attributes, new_attributes};
 use crate::frames::Picker;
 use crate::link::{Link, filetime_now};
-use crate::pacing::{FRAME_100NS, pace_delay};
+use crate::pacing::{FRAME_100NS, reserve_slot};
 use crate::sample_fill::{fill_nv12, fill_rgb32};
-use crate::{Mt, lock};
+use crate::stream_state::{Transition, transition};
+use crate::{Mt, lock, trace};
 
 const LINK_RETRY: Duration = Duration::from_secs(1);
 
@@ -125,34 +126,51 @@ impl MediaStream {
         lock(&self.inner).allocator = Some(allocator);
     }
 
+    /// Start streaming in `media_type` and queue MEStreamStarted.
     pub fn start(&self, media_type: &IMFMediaType) -> Result<()> {
         let mut g = lock(&self.inner);
         let queue = g.queue.clone().ok_or(Error::from(MF_E_SHUTDOWN))?;
-        let allocator = g.allocator.clone().ok_or(Error::from(MF_E_SHUTDOWN))?;
-        g.format = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE)? };
+        Self::prepare(&mut g.0, media_type)?;
         unsafe {
-            allocator.InitializeSampleAllocator(10, media_type)?;
             queue.QueueEventParamVar(
                 MEStreamStarted.0 as u32,
                 &GUID::zeroed(),
                 S_OK,
                 std::ptr::null(),
-            )?;
-        }
-        g.state = MF_STREAM_STATE_RUNNING;
-        g.link = Link::open().ok();
-        g.link_retry_at = Some(Instant::now() + LINK_RETRY);
+            )?
+        };
         Ok(())
     }
 
-    fn start_current(&self) -> Result<()> {
-        let descriptor = self.descriptor()?;
-        let media_type = unsafe { descriptor.GetMediaTypeHandler()?.GetCurrentMediaType()? };
-        self.start(&media_type)
+    /// Initialize the allocator for `media_type`, mark the stream running and
+    /// attach to the app's shared memory. Queues no event.
+    fn prepare(g: &mut StreamInner, media_type: &IMFMediaType) -> Result<()> {
+        let allocator = g.allocator.clone().ok_or(Error::from(MF_E_SHUTDOWN))?;
+        g.format = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE)? };
+        unsafe { allocator.InitializeSampleAllocator(10, media_type)? };
+        g.state = MF_STREAM_STATE_RUNNING;
+        g.link = Link::open()
+            .inspect_err(|e| trace!("shared memory not available yet: {e}"))
+            .ok();
+        g.link_retry_at = Some(Instant::now() + LINK_RETRY);
+        trace!(
+            "stream running ({})",
+            if g.format == MFVideoFormat_NV12 {
+                "NV12"
+            } else {
+                "RGB32"
+            }
+        );
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<()> {
         let mut g = lock(&self.inner);
+        Self::stop_locked(&mut g.0)
+    }
+
+    fn stop_locked(g: &mut StreamInner) -> Result<()> {
+        trace!("stream stop");
         let queue = g.queue.clone().ok_or(Error::from(MF_E_SHUTDOWN))?;
         if let Some(allocator) = &g.allocator {
             unsafe { allocator.UninitializeSampleAllocator()? };
@@ -291,11 +309,19 @@ impl IMFMediaStream_Impl for MediaStream_Impl {
     }
 
     fn RequestSample(&self, token: Ref<IUnknown>) -> Result<()> {
-        // Hold to 30 fps without holding the lock while waiting.
-        let last = self.last_sample.load(Ordering::Relaxed);
-        let delay = pace_delay((last != 0).then_some(last), unsafe { MFGetSystemTime() });
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
+        self.request_sample(token)
+            .inspect_err(|e| trace!("RequestSample failed: {e}"))
+    }
+}
+
+impl MediaStream_Impl {
+    fn request_sample(&self, token: Ref<IUnknown>) -> Result<()> {
+        // Hold to 30 fps without holding the lock while waiting; each
+        // outstanding request gets its own slot.
+        let now = unsafe { MFGetSystemTime() };
+        let slot = reserve_slot(&self.last_sample, now);
+        if slot > now {
+            std::thread::sleep(Duration::from_nanos((slot - now) as u64 * 100));
         }
 
         let mut g = lock(&self.inner);
@@ -303,14 +329,13 @@ impl IMFMediaStream_Impl for MediaStream_Impl {
         let allocator = g.allocator.clone().ok_or(Error::from(MF_E_SHUTDOWN))?;
         let sample = unsafe { allocator.AllocateSample()? };
         let now = unsafe { MFGetSystemTime() };
-        self.last_sample.store(now, Ordering::Relaxed);
         unsafe {
             sample.SetSampleTime(now)?;
             sample.SetSampleDuration(FRAME_100NS)?;
         }
 
         if g.link.is_none() && g.link_retry_at.is_none_or(|at| Instant::now() >= at) {
-            g.link = Link::open().ok();
+            g.link = Self::open_link_quiet();
             g.link_retry_at = Some(Instant::now() + LINK_RETRY);
         }
         let inner: &mut StreamInner = &mut g.0;
@@ -329,24 +354,32 @@ impl IMFMediaStream_Impl for MediaStream_Impl {
     }
 }
 
+impl MediaStream_Impl {
+    /// The 1-second retry of the shared-memory link; failures are expected
+    /// while the app is closed, so they are not traced each time.
+    fn open_link_quiet() -> Option<Link> {
+        Link::open().ok()
+    }
+}
+
 impl IMFMediaStream2_Impl for MediaStream_Impl {
     fn SetStreamState(&self, value: MF_STREAM_STATE) -> Result<()> {
-        let current = self.state();
-        if current == value {
-            return Ok(());
-        }
-        match value {
-            MF_STREAM_STATE_PAUSED if current == MF_STREAM_STATE_RUNNING => {
-                lock(&self.inner).state = value;
+        let mut g = lock(&self.inner);
+        let current = g.state;
+        trace!("SetStreamState {} -> {}", current.0, value.0);
+        match transition(current, value) {
+            Transition::None => Ok(()),
+            Transition::SetOnly => {
+                g.state = value;
                 Ok(())
             }
-            MF_STREAM_STATE_RUNNING if current == MF_STREAM_STATE_PAUSED => {
-                lock(&self.inner).state = value;
-                Ok(())
+            Transition::Resume => {
+                let descriptor = g.descriptor.clone().ok_or(Error::from(MF_E_SHUTDOWN))?;
+                let media_type =
+                    unsafe { descriptor.GetMediaTypeHandler()?.GetCurrentMediaType()? };
+                MediaStream::prepare(&mut g.0, &media_type)
             }
-            MF_STREAM_STATE_RUNNING => self.start_current(),
-            MF_STREAM_STATE_STOPPED => self.stop(),
-            _ => Err(MF_E_INVALID_STATE_TRANSITION.into()),
+            Transition::Stop => MediaStream::stop_locked(&mut g.0),
         }
     }
 

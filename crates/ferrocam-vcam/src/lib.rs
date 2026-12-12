@@ -6,6 +6,7 @@
 pub mod frames;
 pub mod pacing;
 pub mod sample_fill;
+pub mod stream_state;
 
 mod activator;
 mod attrs;
@@ -59,6 +60,20 @@ impl<T> std::ops::DerefMut for Mt<T> {
     }
 }
 
+/// Write a diagnostic line readable with Sysinternals DebugView ("Capture
+/// Global Win32"); costs nothing when no debugger listens.
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        $crate::trace_line(format_args!($($arg)*))
+    };
+}
+pub(crate) use trace;
+
+pub(crate) fn trace_line(args: std::fmt::Arguments) {
+    let line = HSTRING::from(format!("[FerroCam vcam] {args}\n"));
+    unsafe { windows::Win32::System::Diagnostics::Debug::OutputDebugStringW(&line) };
+}
+
 /// Lock a mutex, recovering the data if a previous holder panicked.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -68,6 +83,9 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 extern "system" fn DllMain(module: HINSTANCE, reason: u32, _: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         MODULE.store(module.0 as usize, Ordering::Relaxed);
+        let _ = unsafe {
+            windows::Win32::System::LibraryLoader::DisableThreadLibraryCalls(HMODULE(module.0))
+        };
     }
     true.into()
 }
@@ -86,6 +104,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     unsafe {
         *ppv = std::ptr::null_mut();
         if *clsid != CLSID_FERROCAM {
+            trace!("DllGetClassObject: unknown CLSID {:?}", *clsid);
             return CLASS_E_CLASSNOTAVAILABLE;
         }
         let factory: IClassFactory = factory::ClassFactory.into();
@@ -103,13 +122,17 @@ fn clsid_key() -> String {
     format!("Software\\Classes\\CLSID\\{CLSID_FERROCAM_STR}")
 }
 
-fn module_path() -> Vec<u16> {
-    let mut buf = vec![0u16; 1024];
+/// This DLL's full path, NUL-terminated; `None` if it cannot be read in full.
+fn module_path() -> Option<Vec<u16>> {
+    let mut buf = vec![0u16; 32_768];
     let module = HMODULE(MODULE.load(Ordering::Relaxed) as *mut c_void);
     let n = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
     buf.truncate(n);
     buf.push(0);
-    buf
+    Some(buf)
 }
 
 fn set_string(key: HKEY, name: PCWSTR, value: &[u16]) -> HRESULT {
@@ -120,6 +143,9 @@ fn set_string(key: HKEY, name: PCWSTR, value: &[u16]) -> HRESULT {
 /// Registers the class under HKLM with ThreadingModel Both (needs admin).
 #[unsafe(no_mangle)]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
+    let Some(module) = module_path() else {
+        return windows::Win32::Foundation::E_FAIL;
+    };
     let path = HSTRING::from(format!("{}\\InprocServer32", clsid_key()));
     let mut key = HKEY::default();
     let err = unsafe {
@@ -139,7 +165,7 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
         return err.to_hresult();
     }
     let both: Vec<u16> = "Both".encode_utf16().chain(Some(0)).collect();
-    let mut hr = set_string(key, PCWSTR::null(), &module_path());
+    let mut hr = set_string(key, PCWSTR::null(), &module);
     if hr.is_ok() {
         hr = set_string(key, windows::core::w!("ThreadingModel"), &both);
     }

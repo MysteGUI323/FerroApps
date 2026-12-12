@@ -7,7 +7,8 @@ use windows::core::{Error, GUID, Interface, Result, implement};
 
 use crate::attrs::{attr_call, attr_out, delegate_attributes, new_attributes};
 use crate::source::MediaSource;
-use crate::{CLSID_FERROCAM, Mt, lock};
+use crate::{CLSID_FERROCAM, Mt, lock, trace};
+use windows::Win32::Foundation::E_POINTER;
 
 #[implement(IMFActivate)]
 pub struct Activator {
@@ -35,6 +36,10 @@ delegate_attributes!(Activator_Impl);
 
 impl IMFActivate_Impl for Activator_Impl {
     fn ActivateObject(&self, riid: *const GUID, ppv: *mut *mut core::ffi::c_void) -> Result<()> {
+        if ppv.is_null() || riid.is_null() {
+            return Err(E_POINTER.into());
+        }
+        trace!("ActivateObject {:?}", unsafe { *riid });
         let g = lock(&self.source);
         let source = g.as_ref().ok_or(Error::from(MF_E_SHUTDOWN))?;
         unsafe { source.query(riid, ppv).ok() }

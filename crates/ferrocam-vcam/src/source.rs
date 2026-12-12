@@ -14,10 +14,10 @@ use windows::core::{
 
 use crate::attrs::{attr_call, attr_out, delegate_attributes, new_attributes};
 use crate::stream::MediaStream;
-use crate::{Mt, lock};
+use crate::{Mt, lock, trace};
 
 #[implement(
-    IMFMediaSourceEx,
+    IMFMediaSource2,
     IMFGetService,
     IKsControl,
     IMFSampleAllocatorControl,
@@ -57,7 +57,7 @@ impl MediaSource {
                 stream: None,
             })),
         });
-        let iface: IMFMediaSource = source.to_interface::<IMFMediaSourceEx>().cast()?;
+        let iface: IMFMediaSource = source.to_interface::<IMFMediaSource2>().cast()?;
         let stream = MediaStream::create(&iface)?;
         let descriptor =
             unsafe { MFCreatePresentationDescriptor(Some(&[Some(stream.descriptor()?)]))? };
@@ -142,6 +142,7 @@ impl IMFMediaSource_Impl for MediaSource_Impl {
         time_format: *const GUID,
         start: *const PROPVARIANT,
     ) -> Result<()> {
+        trace!("Start");
         let pd = pd.ok()?;
         if start.is_null() {
             return Err(E_POINTER.into());
@@ -186,6 +187,7 @@ impl IMFMediaSource_Impl for MediaSource_Impl {
     }
 
     fn Stop(&self) -> Result<()> {
+        trace!("Stop");
         let (queue, descriptor, stream) = self.parts()?;
         unsafe {
             if stream.state() != MF_STREAM_STATE_STOPPED {
@@ -206,6 +208,7 @@ impl IMFMediaSource_Impl for MediaSource_Impl {
     }
 
     fn Shutdown(&self) -> Result<()> {
+        trace!("Shutdown");
         let mut g = lock(&self.inner);
         let queue = g.queue.take().ok_or(Error::from(MF_E_SHUTDOWN))?;
         let _ = unsafe { queue.Shutdown() };
@@ -231,6 +234,15 @@ impl IMFMediaSourceEx_Impl for MediaSource_Impl {
 
     /// The CPU path is used on purpose: frames come from shared memory.
     fn SetD3DManager(&self, _: Ref<IUnknown>) -> Result<()> {
+        trace!("SetD3DManager (ignored: CPU path)");
+        Ok(())
+    }
+}
+
+impl IMFMediaSource2_Impl for MediaSource_Impl {
+    /// Parity with the working C++ sample, which accepts and ignores this.
+    fn SetMediaType(&self, id: u32, _: Ref<IMFMediaType>) -> Result<()> {
+        trace!("SetMediaType stream {id}");
         Ok(())
     }
 }
@@ -251,6 +263,7 @@ impl IMFSampleAllocatorControl_Impl for MediaSource_Impl {
         if id != 0 {
             return Err(E_FAIL.into());
         }
+        trace!("SetDefaultAllocator");
         let allocator = allocator.ok()?.cast::<IMFVideoSampleAllocatorEx>()?;
         self.parts()?.2.set_allocator(allocator);
         Ok(())
