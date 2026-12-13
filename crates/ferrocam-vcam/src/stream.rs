@@ -15,7 +15,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{ComObject, Error, GUID, IUnknown, Interface, Ref, Result, implement};
 
 use crate::attrs::{attr_call, attr_out, delegate_attributes, new_attributes};
-use crate::frames::Picker;
+use crate::frames::{FrameKey, Picker, Read};
 use crate::link::{Link, filetime_now};
 use crate::pacing::{FRAME_100NS, reserve_slot};
 use crate::sample_fill::{fill_nv12, fill_rgb32};
@@ -43,6 +43,9 @@ struct StreamInner {
     link: Option<Link>,
     link_retry_at: Option<Instant>,
     nv12: Vec<u8>,
+    /// Which picture `nv12` currently holds.
+    nv12_key: Option<FrameKey>,
+    last_seq: u64,
 }
 
 fn pack(hi: u32, lo: u32) -> u64 {
@@ -102,6 +105,8 @@ impl MediaStream {
                 link: None,
                 link_retry_at: None,
                 nv12: vec![0; nv12_len(VCAM_WIDTH, VCAM_HEIGHT)],
+                nv12_key: None,
+                last_seq: 0,
             })),
             last_sample: AtomicI64::new(0),
         }))
@@ -153,6 +158,7 @@ impl MediaStream {
             .inspect_err(|e| trace!("shared memory not available yet: {e}"))
             .ok();
         g.link_retry_at = Some(Instant::now() + LINK_RETRY);
+        g.nv12_key = None;
         trace!(
             "stream running ({})",
             if g.format == MFVideoFormat_NV12 {
@@ -208,10 +214,16 @@ impl MediaStream {
 }
 
 /// Copy `frame` into the sample's first buffer in the negotiated format.
-fn write_sample(sample: &IMFSample, format: &GUID, frame: &Frame, nv12: &mut [u8]) -> Result<()> {
+fn write_sample(
+    sample: &IMFSample,
+    format: &GUID,
+    frame: &Frame,
+    nv12: &mut [u8],
+    convert: bool,
+) -> Result<()> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let is_nv12 = *format == MFVideoFormat_NV12;
-    if is_nv12 {
+    if is_nv12 && convert {
         bgra_to_nv12(frame, nv12);
     }
     let fill = |dst: &mut [u8], pitch: usize| {
@@ -341,13 +353,20 @@ impl MediaStream_Impl {
         let inner: &mut StreamInner = &mut g.0;
         let link = inner.link.as_ref();
         let now_ft = filetime_now();
-        let frame = inner
-            .picker
-            .pick(|dst| link.and_then(|l| l.read(dst)), now_ft);
+        let last_seq = &mut inner.last_seq;
+        let (frame, key) = inner.picker.pick(
+            |dst| link.map_or(Read::Missing, |l| l.read_new(dst, last_seq)),
+            now_ft,
+        );
         if let Some(l) = link {
             l.mark_read(now_ft); // heartbeat: someone is watching
         }
-        write_sample(&sample, &inner.format, frame, &mut inner.nv12)?;
+        // Convert to NV12 only when the picture changed.
+        let convert = inner.nv12_key != Some(key);
+        write_sample(&sample, &inner.format, frame, &mut inner.nv12, convert)?;
+        if inner.format == MFVideoFormat_NV12 {
+            inner.nv12_key = Some(key);
+        }
 
         unsafe {
             if let Some(token) = token.as_ref() {

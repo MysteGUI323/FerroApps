@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use ferrocam_core::Frame;
+pub use ferrocam_core::shm::Read;
 use ferrocam_core::shm::{VCAM_HEIGHT, VCAM_WIDTH, is_stale};
 
 const PLACEHOLDER_PNG: &[u8] = include_bytes!("../../../assets/ferrocam-off.png");
@@ -55,6 +56,14 @@ fn dark_frame() -> Frame {
     f
 }
 
+/// Identifies the picture served, so per-picture work (NV12 conversion) can
+/// be skipped when the same picture is served again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKey {
+    Placeholder,
+    Live(u64),
+}
+
 /// Keeps the last good live frame so a busy read (the app was mid-write) never
 /// flashes the placeholder; only a stale or never-written feed goes "off".
 pub struct Picker {
@@ -78,16 +87,20 @@ impl Picker {
         }
     }
 
-    /// `read` copies the newest shared frame into the buffer it is given and
-    /// returns its timestamp (`FrameReader::read_into`).
-    pub fn pick(&mut self, read: impl FnOnce(&mut [u8]) -> Option<u64>, now_100ns: u64) -> &Frame {
-        if let Some(ts) = read(&mut self.scratch.data) {
+    /// `read` copies a newly published frame into the buffer it is given
+    /// (`FrameReader::read_new`).
+    pub fn pick(
+        &mut self,
+        read: impl FnOnce(&mut [u8]) -> Read,
+        now_100ns: u64,
+    ) -> (&Frame, FrameKey) {
+        if let Read::Frame(ts) = read(&mut self.scratch.data) {
             std::mem::swap(&mut self.live, &mut self.scratch);
             self.last_ts = Some(ts);
         }
-        match choose(self.last_ts, now_100ns) {
-            FrameChoice::Live => &self.live,
-            FrameChoice::Off => placeholder(),
+        match (choose(self.last_ts, now_100ns), self.last_ts) {
+            (FrameChoice::Live, Some(ts)) => (&self.live, FrameKey::Live(ts)),
+            _ => (placeholder(), FrameKey::Placeholder),
         }
     }
 }
@@ -112,55 +125,108 @@ mod tests {
     }
 
     #[test]
+    fn exactly_one_second_old_is_live() {
+        assert_eq!(choose(Some(40_000_000), 50_000_000), FrameChoice::Live);
+    }
+
+    #[test]
     fn placeholder_decodes() {
         let f = placeholder();
         assert_eq!((f.width, f.height), (1280, 720));
         assert_eq!(f.data.len(), 1280 * 720 * 4);
-        // Top-left corner is the #202020 background, stored as BGRA.
         assert_eq!(&f.data[0..4], &[0x20, 0x20, 0x20, 0xFF]);
     }
 
-    fn filled(v: u8) -> impl FnOnce(&mut [u8]) -> Option<u64> {
+    #[test]
+    fn placeholder_is_the_real_image_not_the_fallback() {
+        assert!(
+            decode_placeholder().is_some(),
+            "embedded PNG must decode at 1280x720"
+        );
+        assert!(
+            placeholder()
+                .data
+                .chunks_exact(4)
+                .any(|p| p != [0x20, 0x20, 0x20, 0xFF]),
+            "has text"
+        );
+        assert!(
+            placeholder().data.chunks_exact(4).all(|p| p[3] == 0xFF),
+            "opaque"
+        );
+    }
+
+    fn filled(v: u8, ts: u64) -> impl FnOnce(&mut [u8]) -> Read {
         move |dst: &mut [u8]| {
             dst.fill(v);
-            Some(40_000_000)
+            Read::Frame(ts)
         }
+    }
+
+    fn all(f: &Frame, v: u8) -> bool {
+        f.data.iter().all(|&b| b == v)
     }
 
     #[test]
     fn picker_never_written_is_placeholder() {
         let mut p = Picker::new();
-        let f = p.pick(|_| None, 50_000_000);
+        let (f, key) = p.pick(|_| Read::Missing, 50_000_000);
         assert_eq!(f.data, placeholder().data);
+        assert_eq!(key, FrameKey::Placeholder);
     }
 
     #[test]
     fn picker_serves_fresh_live_frame() {
         let mut p = Picker::new();
-        let f = p.pick(filled(3), 45_000_000);
-        assert!(f.data.iter().all(|&b| b == 3));
+        let (f, key) = p.pick(filled(3, 40_000_000), 45_000_000);
+        assert!(all(f, 3));
+        assert_eq!(key, FrameKey::Live(40_000_000));
     }
 
     #[test]
     fn picker_busy_read_keeps_last_good_frame() {
         let mut p = Picker::new();
-        p.pick(filled(3), 45_000_000);
-        // A busy read scribbles partial data and fails; the last frame must survive.
-        let f = p.pick(
+        p.pick(filled(3, 40_000_000), 45_000_000);
+        let (f, _) = p.pick(
             |dst: &mut [u8]| {
                 dst[..100].fill(9);
-                None
+                Read::Missing
             },
             46_000_000,
         );
-        assert!(f.data.iter().all(|&b| b == 3));
+        assert!(all(f, 3));
+    }
+
+    #[test]
+    fn picker_unchanged_keeps_live_frame() {
+        let mut p = Picker::new();
+        p.pick(filled(3, 40_000_000), 45_000_000);
+        let (f, key) = p.pick(|_| Read::Unchanged, 46_000_000);
+        assert!(all(f, 3));
+        assert_eq!(key, FrameKey::Live(40_000_000));
     }
 
     #[test]
     fn picker_old_last_frame_goes_off() {
         let mut p = Picker::new();
-        p.pick(filled(3), 45_000_000);
-        let f = p.pick(|_| None, 40_000_000 + 10_000_001);
+        p.pick(filled(3, 40_000_000), 45_000_000);
+        let (f, _) = p.pick(|_| Read::Unchanged, 40_000_000 + 10_000_001);
         assert_eq!(f.data, placeholder().data);
+    }
+
+    #[test]
+    fn picker_successful_read_with_stale_timestamp_is_off() {
+        let mut p = Picker::new();
+        let (f, key) = p.pick(filled(3, 10_000_000), 25_000_000);
+        assert_eq!(f.data, placeholder().data);
+        assert_eq!(key, FrameKey::Placeholder);
+    }
+
+    #[test]
+    fn picker_recovers_after_off() {
+        let mut p = Picker::new();
+        p.pick(filled(3, 10_000_000), 25_000_000);
+        let (f, _) = p.pick(filled(5, 40_000_000), 45_000_000);
+        assert!(all(f, 5));
     }
 }

@@ -39,6 +39,17 @@ const OFF_READER_TS: usize = 32;
 /// A reader counts as active if it served a sample within the last 2 seconds.
 pub const READER_ACTIVE_100NS: u64 = 20_000_000;
 
+/// Result of `FrameReader::read_new`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    /// A newly published frame with this timestamp was copied.
+    Frame(u64),
+    /// Nothing new since the last frame; the buffer was not touched.
+    Unchanged,
+    /// Nothing written yet, or the writer kept the frame busy.
+    Missing,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShmError {
     TooSmall,
@@ -192,6 +203,27 @@ impl<'a> FrameReader<'a> {
     /// After `None`, `dst` may hold a partial frame: copy into a scratch buffer
     /// if the previous good frame must survive.
     pub fn read_into(&self, dst: &mut [u8]) -> Option<u64> {
+        self.read_seq(dst).map(|(ts, _)| ts)
+    }
+
+    /// Like `read_into`, but skips the copy when nothing was published since
+    /// the frame whose sequence number is in `last_seq` (updated on success).
+    pub fn read_new(&self, dst: &mut [u8], last_seq: &mut u64) -> Read {
+        let s = unsafe { atomic(self.base, OFF_SEQ) }.load(Ordering::Acquire);
+        if s != 0 && s % 2 == 0 && s == *last_seq {
+            return Read::Unchanged;
+        }
+        match self.read_seq(dst) {
+            Some((ts, seq)) => {
+                *last_seq = seq;
+                Read::Frame(ts)
+            }
+            None => Read::Missing,
+        }
+    }
+
+    /// Copy the latest frame; returns its timestamp and sequence number.
+    fn read_seq(&self, dst: &mut [u8]) -> Option<(u64, u64)> {
         const BUDGET: Duration = Duration::from_millis(2);
         const MAX_COPIES: u32 = 3;
         let start = Instant::now();
@@ -214,7 +246,7 @@ impl<'a> FrameReader<'a> {
                 self.copy_pixels(dst);
                 fence(Ordering::Acquire);
                 if seq.load(Ordering::Relaxed) == s1 {
-                    return Some(ts);
+                    return Some((ts, s1));
                 }
                 copies += 1;
                 if copies >= MAX_COPIES || start.elapsed() >= BUDGET {
@@ -550,5 +582,33 @@ mod tests {
     #[test]
     fn mapping_name_is_global() {
         assert_eq!(SHM_MAPPING_NAME, "Global\\FerroCamFrames");
+    }
+
+    #[test]
+    fn read_new_skips_unchanged_frames() {
+        let mut r = region();
+        init_region(bytes(&mut r));
+        let base = r.as_mut_ptr() as *mut u8;
+        let mut writer = unsafe { FrameWriter::from_raw(base, SHM_SIZE) }.unwrap();
+        let reader = unsafe { FrameReader::from_raw(base, SHM_SIZE) }.unwrap();
+        let mut last = 0u64;
+        let mut buf = vec![0u8; SHM_PIXELS_SIZE];
+        assert_eq!(
+            reader.read_new(&mut buf, &mut last),
+            Read::Missing,
+            "never written"
+        );
+        writer.write(&vcam_frame(7), 42);
+        assert_eq!(reader.read_new(&mut buf, &mut last), Read::Frame(42));
+        assert_eq!(buf, vcam_frame(7).data);
+        buf.fill(1);
+        assert_eq!(reader.read_new(&mut buf, &mut last), Read::Unchanged);
+        assert!(
+            buf.iter().all(|&b| b == 1),
+            "no copy when nothing new was written"
+        );
+        writer.write(&vcam_frame(9), 50);
+        assert_eq!(reader.read_new(&mut buf, &mut last), Read::Frame(50));
+        assert_eq!(buf, vcam_frame(9).data);
     }
 }

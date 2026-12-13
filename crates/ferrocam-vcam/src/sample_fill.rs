@@ -126,4 +126,40 @@ mod tests {
             Err(FillError::TooSmall)
         );
     }
+
+    #[test]
+    fn nv12_odd_height_rounds_uv_rows_up() {
+        // 2x3: Y rows 1,2 / 3,4 / 5,6 then UV rows (20,21) and (22,23).
+        let src = [1, 2, 3, 4, 5, 6, 20, 21, 22, 23];
+        let mut dst = vec![0xEE; 4 * 3 + 4 + 2];
+        fill_nv12(&src, 2, 3, &mut dst, 4).unwrap();
+        assert_eq!(
+            (&dst[0..2], &dst[4..6], &dst[8..10]),
+            (&[1, 2][..], &[3, 4][..], &[5, 6][..])
+        );
+        assert_eq!((&dst[12..14], &dst[16..18]), (&[20, 21][..], &[22, 23][..]));
+        assert_eq!(&dst[14..16], &[0xEE, 0xEE]);
+    }
+
+    #[test]
+    fn nv12_len_matches_fill_requirement() {
+        for (w, h) in [(2usize, 3usize), (4, 1), (1280, 720)] {
+            let src = vec![0u8; ferrocam_core::pixel::nv12_len(w as u32, h as u32)];
+            let mut dst = vec![0u8; src.len()];
+            assert!(fill_nv12(&src, w, h, &mut dst, w).is_ok(), "{w}x{h}");
+            assert_eq!(
+                fill_nv12(&src[..src.len() - 1], w, h, &mut dst, w),
+                Err(FillError::TooSmall)
+            );
+        }
+    }
+
+    #[test]
+    fn nv12_pitch_smaller_than_width_errors() {
+        let mut dst = vec![0u8; 64];
+        assert_eq!(
+            fill_nv12(&[0u8; 6], 2, 2, &mut dst, 1),
+            Err(FillError::BadPitch)
+        );
+    }
 }

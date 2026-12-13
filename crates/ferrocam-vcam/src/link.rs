@@ -3,7 +3,9 @@
 //! Frame Server (LocalService, session 0) creates `Global\FerroCamFrames` with a
 //! DACL that lets the interactive user open it; the FerroCam app opens it.
 
-use ferrocam_core::shm::{FrameReader, SHM_HEADER_SIZE, SHM_MAGIC, SHM_SIZE, init_region};
+use ferrocam_core::shm::{
+    FrameReader, Read, SHM_HEADER_SIZE, SHM_MAGIC, SHM_MAPPING_NAME, SHM_SIZE, init_region,
+};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -18,7 +20,8 @@ use windows::core::{Result, w};
 
 /// SYSTEM and LocalService: full access. Interactive users: map read and write
 /// only (SECTION_MAP_WRITE | SECTION_MAP_READ), enough for the app to attach.
-const SDDL: windows::core::PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x6;;;IU)");
+/// The mandatory label keeps processes below medium integrity out entirely.
+const SDDL: windows::core::PCWSTR = w!("D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;0x6;;;IU)S:(ML;;NWNR;;;ME)");
 
 pub struct Link {
     mapping: HANDLE,
@@ -31,6 +34,11 @@ unsafe impl Send for Link {}
 
 impl Link {
     pub fn open() -> Result<Link> {
+        Self::open_named(SHM_MAPPING_NAME)
+    }
+
+    /// Create (or open) the section `name` with FerroCam's security descriptor.
+    pub(crate) fn open_named(name: &str) -> Result<Link> {
         unsafe {
             let mut psd = PSECURITY_DESCRIPTOR::default();
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -50,7 +58,7 @@ impl Link {
                 PAGE_READWRITE,
                 0,
                 SHM_SIZE as u32,
-                w!("Global\\FerroCamFrames"),
+                &windows::core::HSTRING::from(name),
             );
             let _ = LocalFree(Some(HLOCAL(psd.0)));
             let mapping = mapping?;
@@ -73,11 +81,12 @@ impl Link {
         }
     }
 
-    /// Copy the newest frame into `dst`; see `FrameReader::read_into`.
-    pub fn read(&self, dst: &mut [u8]) -> Option<u64> {
-        let reader =
-            unsafe { FrameReader::from_raw(self.view.Value as *const u8, SHM_SIZE) }.ok()?;
-        reader.read_into(dst)
+    /// Copy a newly published frame into `dst`; see `FrameReader::read_new`.
+    pub fn read_new(&self, dst: &mut [u8], last_seq: &mut u64) -> Read {
+        match unsafe { FrameReader::from_raw(self.view.Value as *const u8, SHM_SIZE) } {
+            Ok(reader) => reader.read_new(dst, last_seq),
+            Err(_) => Read::Missing,
+        }
     }
 }
 
@@ -104,4 +113,48 @@ impl Drop for Link {
 pub fn filetime_now() -> u64 {
     let ft = unsafe { GetSystemTimePreciseAsFileTime() };
     ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrocam_core::Frame;
+    use ferrocam_core::shm::{FrameWriter, VCAM_HEIGHT, VCAM_WIDTH};
+
+    fn local_name(tag: &str) -> String {
+        format!("Local\\FerroCamTest-{}-{tag}", std::process::id())
+    }
+
+    #[test]
+    fn security_descriptor_creates_a_usable_section() {
+        // Same SDDL (with the mandatory label) as the real Global section.
+        let link =
+            Link::open_named(&local_name("sddl")).expect("SDDL must parse and create the section");
+        let mut seq = 0;
+        let mut buf = vec![0u8; VCAM_WIDTH as usize * VCAM_HEIGHT as usize * 4];
+        assert_eq!(
+            link.read_new(&mut buf, &mut seq),
+            Read::Missing,
+            "initialized, nothing written"
+        );
+    }
+
+    #[test]
+    fn frame_written_through_the_section_is_read_back() {
+        let name = local_name("rw");
+        let link = Link::open_named(&name).unwrap();
+        let mut writer =
+            unsafe { FrameWriter::from_raw(link.view.Value as *mut u8, SHM_SIZE) }.unwrap();
+        let mut f = Frame::new(VCAM_WIDTH, VCAM_HEIGHT);
+        f.data.fill(7);
+        writer.write(&f, filetime_now());
+        let (mut seq, mut buf) = (0, vec![0u8; f.data.len()]);
+        assert!(matches!(link.read_new(&mut buf, &mut seq), Read::Frame(_)));
+        assert!(buf.iter().all(|&b| b == 7));
+        link.mark_read(filetime_now());
+        assert!(
+            writer.reader_active(filetime_now()),
+            "heartbeat visible to the writer"
+        );
+    }
 }
