@@ -73,13 +73,14 @@ fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
 }
 
 fn main() {
-    // DLLs load from System32 and FerroCam's own folder only, never from the
-    // current directory (with /DEPENDENTLOADFLAG covering static imports).
+    // DLLs loaded by bare name come from System32 only: never from the exe's
+    // folder (often Downloads) or the current directory. /DEPENDENTLOADFLAG
+    // does the same for static imports.
     unsafe {
         use windows::Win32::System::LibraryLoader::{
-            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
+            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
         };
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {

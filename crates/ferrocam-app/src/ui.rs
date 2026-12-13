@@ -36,7 +36,9 @@ pub struct Shared {
     pub ctx: OnceLock<egui::Context>,
     pub recording: Mutex<Option<Recording>>,
     /// Set by the capture thread when it had to stop a recording.
-    pub record_note: Mutex<Option<String>>,
+    pub record_note: Arc<Mutex<Option<String>>>,
+    /// Recordings being finished on background threads.
+    finishing: Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// Whether the window is showing (not hidden in the tray).
     pub visible: AtomicBool,
     /// The link to the FerroCam virtual camera.
@@ -54,7 +56,8 @@ impl Shared {
             latest: Mutex::new(None),
             ctx: OnceLock::new(),
             recording: Mutex::new(None),
-            record_note: Mutex::new(None),
+            record_note: Arc::new(Mutex::new(None)),
+            finishing: Mutex::new(Vec::new()),
             visible: AtomicBool::new(visible),
             vcam: Mutex::new(vcam),
         }
@@ -71,39 +74,105 @@ impl Shared {
             || self.vcam.lock().is_ok_and(|mut v| v.reader_active())
     }
 
-    /// Feed the recording, if any; stop it cleanly if the picture size changed.
+    /// Feed the recording, if any. If the frame can't be recorded (the picture
+    /// size changed, or the encoder stopped), the recording is finished on
+    /// another thread so the camera keeps feeding Discord meanwhile.
     fn record(&self, full: &Arc<Frame>) {
-        let Ok(mut rec) = self.recording.lock() else {
-            return;
-        };
-        let Some(r) = rec.as_mut() else { return };
-        let ts = r.started.elapsed().as_nanos() as i64 / 100;
-        if r.recorder.push(full, ts).is_err() {
-            let done = rec.take().expect("checked above");
-            let msg = match done.recorder.finish() {
-                Ok(()) => format!(
-                    "Recording stopped (camera size changed). Saved {}",
-                    done.path.display()
-                ),
-                Err(e) => format!("Recording stopped: {e}"),
+        let stopped = {
+            let Ok(mut rec) = self.recording.lock() else {
+                return;
             };
-            if let Ok(mut n) = self.record_note.lock() {
+            let Some(r) = rec.as_mut() else { return };
+            let ts = r.started.elapsed().as_nanos() as i64 / 100;
+            match r.recorder.push(full, ts) {
+                Ok(()) => return,
+                Err(e) => {
+                    let why = if e.code() == windows::Win32::Foundation::E_INVALIDARG {
+                        Ended::SizeChanged
+                    } else {
+                        Ended::EncoderStopped
+                    };
+                    (rec.take().expect("checked above"), why)
+                }
+            }
+        };
+        self.finish_in_background(stopped.0, stopped.1);
+    }
+
+    fn finish_in_background(&self, done: Recording, why: Ended) {
+        let note = self.record_note.clone();
+        let handle = std::thread::spawn(move || {
+            let msg = finish_message(done, why);
+            if let Ok(mut n) = note.lock() {
                 *n = Some(msg);
             }
+        });
+        if let Ok(mut f) = self.finishing.lock() {
+            f.retain(|h| !h.is_finished());
+            f.push(handle);
         }
     }
 
-    /// Stop and finish the recording, if any. Returns a message for the user.
+    /// The Stop button: hand the recording to a thread so the window doesn't
+    /// freeze while the encoder flushes. Its message arrives in `record_note`.
+    pub fn stop_recording_in_background(&self) {
+        if let Some(done) = self.recording.lock().ok().and_then(|mut r| r.take()) {
+            self.finish_in_background(done, Ended::User);
+        }
+    }
+
+    /// Wait for recordings that are still being finished in the background.
+    pub fn wait_for_finishing(&self) {
+        let pending = self
+            .finishing
+            .lock()
+            .map(|mut f| std::mem::take(&mut *f))
+            .unwrap_or_default();
+        for h in pending {
+            let _ = h.join();
+        }
+    }
+
+    /// A recording is running or still being written: worth holding shutdown for.
+    pub fn recording_busy(&self) -> bool {
+        self.recording.lock().is_ok_and(|r| r.is_some())
+            || self
+                .finishing
+                .lock()
+                .is_ok_and(|f| f.iter().any(|h| !h.is_finished()))
+    }
+
+    /// Stop and finish the recording, if any, and wait for any being finished
+    /// in the background. Returns a message for the user.
     pub fn stop_recording(&self) -> Option<String> {
-        let done = self.recording.lock().ok()?.take()?;
-        let dropped = done.recorder.dropped;
-        Some(match done.recorder.finish() {
-            Ok(()) if dropped > 0 => {
-                format!("Saved {} ({dropped} frames skipped)", done.path.display())
-            }
-            Ok(()) => format!("Saved {}", done.path.display()),
-            Err(e) => format!("Couldn't finish the recording: {e}"),
-        })
+        let done = self.recording.lock().ok().and_then(|mut r| r.take());
+        let msg = done.map(|d| finish_message(d, Ended::User));
+        self.wait_for_finishing();
+        msg
+    }
+}
+
+/// Why a recording ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    User,
+    SizeChanged,
+    EncoderStopped,
+}
+
+/// Finish the file and describe the result for the user.
+fn finish_message(done: Recording, why: Ended) -> String {
+    let dropped = done.recorder.dropped;
+    let path = done.path.display().to_string();
+    match (done.recorder.finish(), why) {
+        (Ok(()), Ended::SizeChanged) => {
+            format!("Recording stopped (camera size changed). Saved {path}")
+        }
+        (Ok(()), Ended::EncoderStopped) => format!("Recording stopped. Saved {path}"),
+        (Ok(()), Ended::User) if dropped > 0 => format!("Saved {path} ({dropped} frames skipped)"),
+        (Ok(()), Ended::User) => format!("Saved {path}"),
+        (Err(e), Ended::User) => format!("Couldn't finish the recording: {e}"),
+        (Err(e), _) => format!("Recording stopped: {e}"),
     }
 }
 
@@ -121,7 +190,13 @@ fn frame_sink(shared: Arc<Shared>) -> FrameSink {
             full: visible || recording,
             vcam: watched,
         };
-        if let Some(v) = process(frame, &shared.settings(), want, &mut outputs)
+        // Only the orientation; no clone of the whole Settings per frame.
+        let orientation = shared
+            .settings
+            .lock()
+            .map(|s| s.orientation)
+            .unwrap_or_default();
+        if let Some(v) = process(frame, &orientation, want, &mut outputs)
             && let Some(l) = link.as_mut()
         {
             l.send(v);
@@ -370,14 +445,7 @@ impl FerroCamApp {
                     .clicked()
                 {
                     // Flushing the encoder can take a moment; don't freeze the window.
-                    let shared = self.shared.clone();
-                    std::thread::spawn(move || {
-                        if let Some(msg) = shared.stop_recording()
-                            && let Ok(mut n) = shared.record_note.lock()
-                        {
-                            *n = Some(msg);
-                        }
-                    });
+                    self.shared.stop_recording_in_background();
                     self.note = Some(("Saving the recording…".into(), Instant::now()));
                 }
             }
@@ -605,6 +673,7 @@ mod tests {
         start_fake_recording(&s, 4, 4);
         s.record(&Arc::new(Frame::new(8, 8)));
         assert!(s.recording.lock().unwrap().is_none());
+        s.wait_for_finishing();
         let note = s.record_note.lock().unwrap().clone().unwrap();
         assert!(note.contains("camera size changed"), "{note}");
     }
@@ -624,6 +693,144 @@ mod tests {
         assert!(!s.camera_wanted(), "hidden, not recording, nobody watching");
         start_fake_recording(&s, 4, 4);
         assert!(s.camera_wanted());
+    }
+
+    fn frame_4x2() -> Frame {
+        let mut f = Frame::new(4, 2);
+        for (i, px) in f.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = i as u8;
+        }
+        f
+    }
+
+    #[test]
+    fn sink_publishes_transformed_frames_while_visible() {
+        let s = Arc::new(shared());
+        s.settings.lock().unwrap().orientation.flip_h = true;
+        let mut sink = frame_sink(s.clone());
+        for _ in 0..3 {
+            sink(&frame_4x2());
+        }
+        let l = s.latest.lock().unwrap().clone().expect("nothing published");
+        assert_eq!(l.seq, 3);
+        assert_eq!((l.full.width, l.full.height), (4, 2));
+        assert_eq!(
+            l.full.data[0], 3,
+            "first pixel should be the flipped last one"
+        );
+    }
+
+    #[test]
+    fn sink_records_while_hidden_without_publishing() {
+        let s = Arc::new(shared());
+        s.visible.store(false, Ordering::Relaxed);
+        let seen = start_fake_recording(&s, 4, 2);
+        let mut sink = frame_sink(s.clone());
+        for _ in 0..3 {
+            sink(&frame_4x2());
+        }
+        assert!(s.latest.lock().unwrap().is_none(), "published while hidden");
+        assert!(s.stop_recording().unwrap().starts_with("Saved"));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "hidden recording lost frames"
+        );
+        assert!(
+            s.record_note.lock().unwrap().is_none(),
+            "recording was stopped early"
+        );
+    }
+
+    #[test]
+    fn sink_does_nothing_visible_when_hidden_and_idle() {
+        let s = Arc::new(shared());
+        s.visible.store(false, Ordering::Relaxed);
+        let mut sink = frame_sink(s.clone());
+        sink(&frame_4x2());
+        assert!(s.latest.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn stop_reports_skipped_frames() {
+        let s = shared();
+        let (gate_tx, gate_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let recorder = Recorder::with_encoder(4, 4, move |rx| {
+            let _ = gate_rx.recv();
+            for _ in rx {}
+            Ok(())
+        });
+        *s.recording.lock().unwrap() = Some(Recording {
+            recorder,
+            started: Instant::now(),
+            path: PathBuf::from("clip.mp4"),
+        });
+        for _ in 0..10 {
+            s.record(&Arc::new(Frame::new(4, 4)));
+        }
+        gate_tx.send(()).unwrap();
+        let msg = s.stop_recording().unwrap();
+        assert!(msg.contains("2 frames skipped"), "{msg}");
+    }
+
+    #[test]
+    fn stop_reports_a_failed_finish() {
+        let s = shared();
+        let recorder = Recorder::with_encoder(4, 4, |rx| {
+            drop(rx);
+            Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "disk full",
+            ))
+        });
+        *s.recording.lock().unwrap() = Some(Recording {
+            recorder,
+            started: Instant::now(),
+            path: PathBuf::from("clip.mp4"),
+        });
+        let msg = s.stop_recording().unwrap();
+        assert!(
+            msg.starts_with("Couldn't finish") && msg.contains("disk full"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_recording_stopped_in_the_background_is_finished_before_exit() {
+        let s = Arc::new(shared());
+        let seen = Arc::new(Mutex::new(0));
+        let seen2 = seen.clone();
+        let recorder = Recorder::with_encoder(4, 4, move |rx| {
+            for _ in rx {
+                std::thread::sleep(Duration::from_millis(50)); // slow flush
+                *seen2.lock().unwrap() += 1;
+            }
+            Ok(())
+        });
+        *s.recording.lock().unwrap() = Some(Recording {
+            recorder,
+            started: Instant::now(),
+            path: PathBuf::from("clip.mp4"),
+        });
+        for _ in 0..4 {
+            s.record(&Arc::new(Frame::new(4, 4)));
+        }
+        s.stop_recording_in_background();
+        assert!(
+            s.recording_busy(),
+            "a finishing recording must still block shutdown"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        on_end_session(&s, &tmp.path().join("settings.toml"));
+        assert_eq!(*seen.lock().unwrap(), 4, "exit did not wait for the flush");
+        assert!(!s.recording_busy());
+        assert!(
+            s.record_note
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Saved"))
+        );
     }
 
     #[test]

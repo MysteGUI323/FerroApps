@@ -60,6 +60,7 @@ pub fn keep_running(
 pub type FrameSink = Box<dyn FnMut(&Frame) + Send>;
 
 /// An open camera: fills the frame it is given (resizing it if needed).
+/// The alpha byte of each pixel is undefined.
 /// Returns false for a gap with no picture.
 pub(crate) trait Source {
     fn read_into(&mut self, f: &mut Frame) -> windows::core::Result<bool>;
@@ -450,9 +451,8 @@ impl Reader {
                 let _ = buffer.Unlock();
             }
         }
-        for px in frame.data.as_chunks_mut::<4>().0 {
-            px[3] = 255; // RGB32 leaves alpha undefined
-        }
+        // Alpha is left as the camera sent it (RGB32 leaves it undefined);
+        // render() makes every output pixel opaque.
         Ok(true)
     }
 }
@@ -558,6 +558,7 @@ mod tests {
 
     /// A camera that hands out numbered frames and can fail on demand.
     struct FakeCam {
+        resizes: Arc<std::sync::atomic::AtomicU32>,
         n: u8,
         fail_first_read: bool,
         dropped: Arc<AtomicBool>,
@@ -570,6 +571,7 @@ mod tests {
                 return Err(windows::Win32::Foundation::E_FAIL.into());
             }
             if (f.width, f.height) != (4, 2) {
+                self.resizes.fetch_add(1, Ordering::Relaxed);
                 *f = Frame::new(4, 2);
             }
             self.n = self.n.wrapping_add(1);
@@ -603,11 +605,21 @@ mod tests {
         fail_first: bool,
         dropped: Arc<AtomicBool>,
     ) -> Opener {
+        fake_opener_counting(opens, fail_first, dropped, Default::default())
+    }
+
+    fn fake_opener_counting(
+        opens: Arc<std::sync::atomic::AtomicU32>,
+        fail_first: bool,
+        dropped: Arc<AtomicBool>,
+        resizes: Arc<std::sync::atomic::AtomicU32>,
+    ) -> Opener {
         Box::new(move |_| {
             let k = opens.fetch_add(1, Ordering::Relaxed);
             dropped.store(false, Ordering::Relaxed);
             Ok((
                 Box::new(FakeCam {
+                    resizes: resizes.clone(),
                     n: 0,
                     fail_first_read: fail_first && k == 0,
                     dropped: dropped.clone(),
@@ -619,23 +631,35 @@ mod tests {
 
     #[test]
     fn frames_reach_the_sink_in_one_reused_buffer() {
-        let ptrs = Arc::new(Mutex::new(Vec::new()));
-        let p2 = ptrs.clone();
+        let firsts = Arc::new(Mutex::new(Vec::new()));
+        let f2 = firsts.clone();
         let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let resizes = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let cap = Capture::start_with(
             Target::Exact("fake".into()),
-            Box::new(move |f: &Frame| p2.lock().unwrap().push(f.data.as_ptr() as usize)),
+            Box::new(move |f: &Frame| f2.lock().unwrap().push(f.data[0])),
             always(),
-            fake_opener(opens, false, Arc::new(AtomicBool::new(false))),
+            fake_opener_counting(
+                opens,
+                false,
+                Arc::new(AtomicBool::new(false)),
+                resizes.clone(),
+            ),
             FAST,
         );
-        wait_for("frames", || ptrs.lock().unwrap().len() >= 5);
+        wait_for("frames", || firsts.lock().unwrap().len() >= 5);
         assert_eq!(cap.status(), CameraStatus::Running);
         assert_eq!(cap.current_id().as_deref(), Some("fake"));
-        let p = ptrs.lock().unwrap();
-        assert!(
-            p.windows(2).all(|w| w[0] == w[1]),
+        drop(cap);
+        assert_eq!(
+            resizes.load(Ordering::Relaxed),
+            1,
             "a new frame buffer per frame"
+        );
+        let v = firsts.lock().unwrap();
+        assert!(
+            v.windows(2).all(|w| w[1] == w[0].wrapping_add(1)),
+            "stale or skipped frames: {v:?}"
         );
     }
 
@@ -665,25 +689,90 @@ mod tests {
         let w2 = wanted.clone();
         let dropped = Arc::new(AtomicBool::new(false));
         let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        // A long grace, so scheduler jitter can't make "not released yet" flaky.
+        let timing = Timing {
+            grace: Duration::from_millis(1000),
+            ..FAST
+        };
         let cap = Capture::start_with(
             Target::Exact("fake".into()),
             Box::new(|_: &Frame| {}),
             Arc::new(move || w2.load(Ordering::Relaxed)),
             fake_opener(opens, false, dropped.clone()),
-            FAST,
+            timing,
         );
         wait_for("running", || cap.status() == CameraStatus::Running);
         wanted.store(false, Ordering::Relaxed);
         let released_at = Instant::now();
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
             cap.status(),
             CameraStatus::Running,
             "released before the grace period"
         );
         wait_for("paused", || cap.status() == CameraStatus::Paused);
-        assert!(released_at.elapsed() >= FAST.grace);
+        // The last "wanted" check may precede the store by one check interval.
+        assert!(released_at.elapsed() + timing.check + Duration::from_millis(20) >= timing.grace);
         assert!(dropped.load(Ordering::Relaxed), "the camera was not closed");
+    }
+
+    #[test]
+    fn no_demand_never_opens_the_camera() {
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cap = Capture::start_with(
+            Target::Exact("fake".into()),
+            Box::new(|_: &Frame| {}),
+            Arc::new(|| false),
+            fake_opener(opens.clone(), false, Arc::new(AtomicBool::new(false))),
+            FAST,
+        );
+        wait_for("paused", || cap.status() == CameraStatus::Paused);
+        std::thread::sleep(FAST.check * 5);
+        assert_eq!(
+            opens.load(Ordering::Relaxed),
+            0,
+            "the webcam was opened (light flashed)"
+        );
+        assert_eq!(cap.current_id(), None);
+    }
+
+    #[test]
+    fn a_missing_camera_is_retried_at_the_retry_interval() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c2 = calls.clone();
+        let cap = Capture::start_with(
+            Target::Exact("fake".into()),
+            Box::new(|_: &Frame| {}),
+            always(),
+            Box::new(move |_| {
+                c2.lock().unwrap().push(Instant::now());
+                Err("no camera here".into())
+            }),
+            FAST,
+        );
+        wait_for("three attempts", || calls.lock().unwrap().len() >= 3);
+        assert_eq!(
+            cap.status(),
+            CameraStatus::Unavailable("no camera here".into())
+        );
+        assert_eq!(cap.current_id(), None);
+        let c = calls.lock().unwrap();
+        for w in c.windows(2) {
+            assert!(
+                w[1] - w[0] + Duration::from_millis(5) >= FAST.retry,
+                "retried too fast"
+            );
+        }
+    }
+
+    #[test]
+    fn keep_running_boundaries() {
+        let t0 = Instant::now();
+        assert!(
+            !keep_running(false, true, t0, t0 + GRACE, GRACE),
+            "exactly the grace period ends it"
+        );
+        assert!(keep_running(true, true, t0, t0 + GRACE * 10, GRACE));
     }
 
     #[test]

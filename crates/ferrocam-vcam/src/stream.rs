@@ -159,6 +159,7 @@ impl MediaStream {
             .ok();
         g.link_retry_at = Some(Instant::now() + LINK_RETRY);
         g.nv12_key = None;
+        g.last_seq = 0; // a re-created section counts from zero again
         trace!(
             "stream running ({})",
             if g.format == MFVideoFormat_NV12 {

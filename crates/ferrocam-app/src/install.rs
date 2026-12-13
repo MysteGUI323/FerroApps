@@ -272,10 +272,18 @@ fn replace_file(src: &Path, dst: &Path) -> Result<Replaced, String> {
         .unwrap_or(0);
     let aside = aside_path(dst, stamp);
     fs::rename(dst, &aside).map_err(|e| format!("replace {}: {e}", dst.display()))?;
-    delete_on_reboot(&aside);
-    fs::copy(src, dst)
-        .map(|_| Replaced::MovedAside)
-        .map_err(|e| format!("copy to {}: {e}", dst.display()))
+    match fs::copy(src, dst) {
+        Ok(_) => {
+            delete_on_reboot(&aside);
+            Ok(Replaced::MovedAside)
+        }
+        Err(e) => {
+            // Never leave the installed copy missing.
+            let _ = fs::remove_file(dst);
+            let _ = fs::rename(&aside, dst);
+            Err(format!("copy to {}: {e}", dst.display()))
+        }
+    }
 }
 
 fn aside_path(dst: &Path, stamp: u64) -> PathBuf {
@@ -488,6 +496,53 @@ mod tests {
         std::fs::write(&dst, b"old").unwrap();
         assert_eq!(replace_file(&src, &dst), Ok(Replaced::Copied));
         assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_file_in_use_is_moved_aside_and_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("new.dll"), tmp.path().join("cam.dll"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        // Like Frame Server holding the DLL: no writes, but renames allowed.
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&dst)
+            .unwrap();
+        assert_eq!(replace_file(&src, &dst), Ok(Replaced::MovedAside));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+        let asides: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("cam.dll.old"))
+            .collect();
+        assert_eq!(asides.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_replacement_puts_the_old_file_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (
+            tmp.path().join("missing-src.dll"),
+            tmp.path().join("cam.dll"),
+        );
+        std::fs::write(&dst, b"old").unwrap();
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4)
+            .open(&dst)
+            .unwrap();
+        assert!(replace_file(&src, &dst).is_err());
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"old",
+            "the installed copy was lost"
+        );
     }
 
     #[test]

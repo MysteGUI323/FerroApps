@@ -4,7 +4,7 @@
 //! DACL that lets the interactive user open it; the FerroCam app opens it.
 
 use ferrocam_core::shm::{
-    FrameReader, Read, SHM_HEADER_SIZE, SHM_MAGIC, SHM_MAPPING_NAME, SHM_SIZE, init_region,
+    FrameReader, Read, SHM_HEADER_SIZE, SHM_MAPPING_NAME, SHM_SIZE, init_region,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree};
 use windows::Win32::Security::Authorization::{
@@ -60,6 +60,10 @@ impl Link {
                 SHM_SIZE as u32,
                 &windows::core::HSTRING::from(name),
             );
+            // A section that already existed (another stream in this process)
+            // has its header already; only a fresh, still-private one is set up.
+            let fresh = windows::Win32::Foundation::GetLastError()
+                != windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
             let _ = LocalFree(Some(HLOCAL(psd.0)));
             let mapping = mapping?;
             // Mapping exactly SHM_SIZE fails if a smaller section was squatted.
@@ -69,9 +73,10 @@ impl Link {
                 let _ = CloseHandle(mapping);
                 return Err(err);
             }
-            // Read the magic without a Rust reference over memory the app may be
-            // writing; only a missing header is initialized.
-            if u32::from_le(std::ptr::read_unaligned(view.Value as *const u32)) != SHM_MAGIC {
+            // Nobody else can have the fresh section mapped yet, so a &mut is
+            // sound here. An existing one is never rewritten: a bad header
+            // just reads as "no frame" (the placeholder).
+            if fresh {
                 init_region(std::slice::from_raw_parts_mut(
                     view.Value as *mut u8,
                     SHM_HEADER_SIZE,
@@ -156,5 +161,46 @@ mod tests {
             writer.reader_active(filetime_now()),
             "heartbeat visible to the writer"
         );
+    }
+
+    #[test]
+    fn opening_an_existing_section_keeps_its_frame() {
+        // Another stream in Frame Server already created and initialized it
+        // (here: a section with the default DACL, which this user may reopen).
+        let name = local_name("existing");
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                SHM_SIZE as u32,
+                &windows::core::HSTRING::from(&name),
+            )
+        }
+        .unwrap();
+        let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, SHM_SIZE) };
+        unsafe {
+            init_region(std::slice::from_raw_parts_mut(
+                view.Value as *mut u8,
+                SHM_SIZE,
+            ))
+        };
+        let mut writer = unsafe { FrameWriter::from_raw(view.Value as *mut u8, SHM_SIZE) }.unwrap();
+        let mut f = Frame::new(VCAM_WIDTH, VCAM_HEIGHT);
+        f.data.fill(5);
+        writer.write(&f, filetime_now());
+        let link = Link::open_named(&name).unwrap();
+        let (mut seq, mut buf) = (0, vec![0u8; f.data.len()]);
+        assert!(
+            matches!(link.read_new(&mut buf, &mut seq), Read::Frame(_)),
+            "header was reset"
+        );
+        assert!(buf.iter().all(|&b| b == 5));
+        drop(link);
+        unsafe {
+            let _ = UnmapViewOfFile(view);
+            let _ = CloseHandle(handle);
+        }
     }
 }
