@@ -108,6 +108,107 @@ impl Orientation {
     }
 }
 
+/// Where the picture sits for one source and output size, in the rotated
+/// source's coordinates: `s` output pixels per source pixel, the centre of the
+/// view, and how far that centre can move each way (the pan range).
+struct View {
+    s: f32,
+    cx: f32,
+    cy: f32,
+    wr: f32,
+    hr: f32,
+    slack_x: f32,
+    slack_y: f32,
+}
+
+fn view(o: &Orientation, src: (u32, u32), out: (u32, u32)) -> View {
+    let (w, h) = (src.0 as f32, src.1 as f32);
+    let (wo, ho) = (out.0 as f32, out.1 as f32);
+    let (wr, hr) = if o.rotation.swaps_axes() {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let s = (wo / wr).max(ho / hr) * o.zoom;
+    let slack_x = ((wr - wo / s) / 2.0).max(0.0);
+    let slack_y = ((hr - ho / s) / 2.0).max(0.0);
+    View {
+        s,
+        cx: wr / 2.0 + o.pan_x * slack_x,
+        cy: hr / 2.0 + o.pan_y * slack_y,
+        wr,
+        hr,
+        slack_x,
+        slack_y,
+    }
+}
+
+/// The pan value that puts the view's centre at `c`, given its range.
+fn pan_for(c: f32, mid: f32, slack: f32) -> f32 {
+    if slack > 0.0 { (c - mid) / slack } else { 0.0 }
+}
+
+impl Orientation {
+    /// Move the picture by (`dx`, `dy`) output pixels, as when dragging it
+    /// with the mouse. It stops where the picture's edge reaches the frame's.
+    pub fn dragged(self, src: (u32, u32), out: (u32, u32), dx: f32, dy: f32) -> Orientation {
+        let o = self.sanitized();
+        if src.0 == 0 || src.1 == 0 || out.0 == 0 || out.1 == 0 {
+            return o;
+        }
+        let v = view(&o, src, out);
+        let pan_x = if v.slack_x > 0.0 {
+            pan_for(v.cx - dx / v.s, v.wr / 2.0, v.slack_x)
+        } else {
+            o.pan_x
+        };
+        let pan_y = if v.slack_y > 0.0 {
+            pan_for(v.cy - dy / v.s, v.hr / 2.0, v.slack_y)
+        } else {
+            o.pan_y
+        };
+        Orientation { pan_x, pan_y, ..o }.sanitized()
+    }
+
+    /// Zoom by `factor`, keeping the spot (`ax`, `ay`) output pixels from the
+    /// frame's centre where it is, as when scrolling over the preview.
+    pub fn zoomed_at(
+        self,
+        src: (u32, u32),
+        out: (u32, u32),
+        factor: f32,
+        ax: f32,
+        ay: f32,
+    ) -> Orientation {
+        let o = self.sanitized();
+        if src.0 == 0
+            || src.1 == 0
+            || out.0 == 0
+            || out.1 == 0
+            || !factor.is_finite()
+            || factor <= 0.0
+        {
+            return o;
+        }
+        let before = view(&o, src, out);
+        let zoomed = Orientation {
+            zoom: o.zoom * factor,
+            ..o
+        }
+        .sanitized();
+        let after = view(&zoomed, src, out);
+        // The source point under the cursor stays under it.
+        let cx = before.cx + ax * (1.0 / before.s - 1.0 / after.s);
+        let cy = before.cy + ay * (1.0 / before.s - 1.0 / after.s);
+        Orientation {
+            pan_x: pan_for(cx, after.wr / 2.0, after.slack_x),
+            pan_y: pan_for(cy, after.hr / 2.0, after.slack_y),
+            ..zoomed
+        }
+        .sanitized()
+    }
+}
+
 /// Render `src` into `out` (any size) with the given orientation, crop to fill
 /// and nearest-neighbor sampling. Never leaves empty areas. Output pixels are
 /// always opaque (webcam RGB32 leaves alpha undefined).
@@ -135,14 +236,7 @@ pub fn render(src: &Frame, o: &Orientation, out: &mut Frame) {
 
     let (w, h) = (src.width as f32, src.height as f32);
     let (wo, ho) = (out_w as f32, out_h as f32);
-    let (wr, hr) = if o.rotation.swaps_axes() {
-        (h, w)
-    } else {
-        (w, h)
-    };
-    let s = (wo / wr).max(ho / hr) * o.zoom;
-    let cx = wr / 2.0 + o.pan_x * ((wr - wo / s) / 2.0).max(0.0);
-    let cy = hr / 2.0 + o.pan_y * ((hr - ho / s) / 2.0).max(0.0);
+    let View { s, cx, cy, .. } = view(&o, (src.width, src.height), (out.width, out.height));
     let (sw, sh) = (src.width as usize, src.height as usize);
 
     // Source column / row for a coordinate in the unflipped source image.
@@ -193,6 +287,156 @@ mod tests {
 
     fn o() -> Orientation {
         Orientation::default()
+    }
+
+    /// Each pixel records where it came from: B,G = column (16 bit), R = row.
+    fn coord_frame(w: u32, h: u32) -> Frame {
+        let mut f = Frame::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                f.data[i] = (x & 0xFF) as u8;
+                f.data[i + 1] = (x >> 8) as u8;
+                f.data[i + 2] = y as u8;
+            }
+        }
+        f
+    }
+
+    fn src_at(f: &Frame, x: u32, y: u32) -> (i32, i32) {
+        let i = ((y * f.width + x) * 4) as usize;
+        (
+            f.data[i] as i32 | (f.data[i + 1] as i32) << 8,
+            f.data[i + 2] as i32,
+        )
+    }
+
+    fn near(a: (i32, i32), b: (i32, i32)) -> bool {
+        (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1
+    }
+
+    const SIZE: (u32, u32) = (160, 90);
+
+    #[test]
+    fn dragging_moves_the_picture_with_the_cursor() {
+        let src = coord_frame(160, 90);
+        let zoomed = Orientation { zoom: 2.0, ..o() };
+        let before = run(&src, zoomed, 160, 90);
+        let moved = zoomed.dragged(SIZE, SIZE, 10.0, 6.0);
+        let after = run(&src, moved, 160, 90);
+        for (x, y) in [(40, 30), (80, 45), (100, 20)] {
+            assert_eq!(
+                src_at(&after, x + 10, y + 6),
+                src_at(&before, x, y),
+                "at ({x},{y})"
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_stops_at_the_edge_of_the_picture() {
+        let zoomed = Orientation { zoom: 2.0, ..o() };
+        let moved = zoomed.dragged(SIZE, SIZE, 10_000.0, -10_000.0);
+        assert_eq!((moved.pan_x, moved.pan_y), (-1.0, 1.0));
+    }
+
+    #[test]
+    fn nothing_moves_when_the_picture_just_fits() {
+        assert_eq!(o().dragged(SIZE, SIZE, 25.0, -12.0), o());
+    }
+
+    #[test]
+    fn dragging_works_when_rotated() {
+        let src = coord_frame(160, 90);
+        let turned = Orientation {
+            rotation: Rotation::R90,
+            ..o()
+        };
+        let before = run(&src, turned, 160, 90);
+        let moved = turned.dragged(SIZE, SIZE, 0.0, 8.0);
+        assert_ne!(
+            moved, turned,
+            "a tall picture in a wide frame has room to move"
+        );
+        let after = run(&src, moved, 160, 90);
+        for (x, y) in [(30, 20), (80, 40), (120, 60)] {
+            assert!(
+                near(src_at(&after, x, y + 8), src_at(&before, x, y)),
+                "at ({x},{y})"
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_follows_the_cursor_when_flipped() {
+        let src = coord_frame(160, 90);
+        let flipped = Orientation {
+            zoom: 2.0,
+            flip_h: true,
+            flip_v: true,
+            ..o()
+        };
+        let before = run(&src, flipped, 160, 90);
+        let after = run(&src, flipped.dragged(SIZE, SIZE, -12.0, 4.0), 160, 90);
+        for (x, y) in [(40, 30), (90, 50)] {
+            assert!(
+                near(src_at(&after, x - 12, y + 4), src_at(&before, x, y)),
+                "at ({x},{y})"
+            );
+        }
+    }
+
+    #[test]
+    fn zooming_keeps_the_spot_under_the_cursor() {
+        let src = coord_frame(160, 90);
+        for (start, factor, ax, ay) in [
+            (o(), 2.0, 30.0, -10.0),
+            (
+                Orientation {
+                    zoom: 2.0,
+                    pan_x: 0.3,
+                    ..o()
+                },
+                1.5,
+                -20.0,
+                12.0,
+            ),
+            (
+                Orientation {
+                    zoom: 4.0,
+                    pan_y: -0.5,
+                    ..o()
+                },
+                0.8,
+                15.0,
+                15.0,
+            ),
+        ] {
+            let before = run(&src, start, 160, 90);
+            let after = run(&src, start.zoomed_at(SIZE, SIZE, factor, ax, ay), 160, 90);
+            let (x, y) = ((80.0 + ax) as u32, (45.0 + ay) as u32);
+            assert!(
+                near(src_at(&after, x, y), src_at(&before, x, y)),
+                "{start:?} x{factor}"
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_stays_between_1_and_8() {
+        let z = o().zoomed_at(SIZE, SIZE, 100.0, 0.0, 0.0);
+        assert_eq!(z.zoom, 8.0);
+        let back = Orientation {
+            zoom: 2.0,
+            pan_x: 0.5,
+            ..o()
+        }
+        .zoomed_at(SIZE, SIZE, 0.1, 10.0, 10.0);
+        assert_eq!(
+            (back.zoom, back.pan_x, back.pan_y),
+            (1.0, 0.0, 0.0),
+            "fully out means centred"
+        );
     }
 
     #[test]

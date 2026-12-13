@@ -233,6 +233,61 @@ fn save_due(dirty_since: Option<Instant>, now: Instant, force: bool) -> bool {
     dirty_since.is_some_and(|t| force || now.duration_since(t) >= SAVE_DEBOUNCE)
 }
 
+/// A move on screen (points) in the picture's own pixels. The preview is drawn
+/// at `scale` points per pixel, flipped when mirrored.
+fn screen_to_output(delta: egui::Vec2, scale: f32, mirror: bool) -> (f32, f32) {
+    let dx = delta.x / scale;
+    (if mirror { -dx } else { dx }, delta.y / scale)
+}
+
+/// OBS-style framing on the preview: drag to move the picture, scroll to zoom
+/// around the cursor, double-click to reset. Returns the new orientation if
+/// the mouse changed it. `size` is the picture's size in pixels (the preview
+/// shows the full-size picture, so source and output sizes are the same).
+fn frame_with_mouse(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    o: Orientation,
+    size: (u32, u32),
+    scale: f32,
+    mirror: bool,
+) -> Option<Orientation> {
+    if response.double_clicked() {
+        return Some(Orientation {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            ..o
+        });
+    }
+    let mut next = o;
+    if response.dragged() {
+        let (dx, dy) = screen_to_output(response.drag_delta(), scale, mirror);
+        next = next.dragged(size, size, dx, dy);
+    }
+    if response.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll != 0.0
+            && let Some(pos) = response.hover_pos()
+        {
+            let (ax, ay) = screen_to_output(pos - response.rect.center(), scale, mirror);
+            next = next.zoomed_at(size, size, (scroll / 200.0).exp(), ax, ay);
+        }
+    }
+    // Show a hand when there is room to move the picture.
+    if next.dragged(size, size, 1.0, 1.0) != next || next.dragged(size, size, -1.0, -1.0) != next {
+        let icon = if response.dragged() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        };
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(icon);
+        }
+    }
+    (next != o).then_some(next)
+}
+
 /// BGRA to egui's RGBA in one pass.
 fn to_color_image(f: &Frame) -> egui::ColorImage {
     let pixels = f
@@ -550,6 +605,8 @@ impl FerroCamApp {
             Some(CameraStatus::Paused) => Some("Camera paused (nothing is using it).".to_string()),
             _ => None,
         };
+        let settings = self.shared.settings();
+        let mut framed: Option<Orientation> = None;
         ui.centered_and_justified(|ui| {
             if let Some(msg) = message {
                 ui.label(msg);
@@ -557,18 +614,30 @@ impl FerroCamApp {
                 let [w, h] = t.resolution().map(|v| v as f32);
                 let avail = ui.available_size();
                 let scale = (avail.x / w).min(avail.y / h).max(0.01);
-                let mirror = self.shared.settings().preview_mirror;
-                ui.add(
+                let mirror = settings.preview_mirror;
+                let response = ui.add(
                     egui::Image::new(egui::load::SizedTexture::new(
                         t.id(),
                         egui::vec2(w * scale, h * scale),
                     ))
-                    .uv(preview_uv(mirror)),
+                    .uv(preview_uv(mirror))
+                    .sense(egui::Sense::click_and_drag()),
+                );
+                framed = frame_with_mouse(
+                    ui,
+                    &response,
+                    settings.orientation,
+                    (w as u32, h as u32),
+                    scale,
+                    mirror,
                 );
             } else {
                 ui.label("Starting camera…");
             }
         });
+        if let Some(o) = framed {
+            self.edit_settings(|cur| cur.orientation = o);
+        }
     }
 }
 
@@ -854,6 +923,25 @@ mod tests {
         assert!(s.recording.lock().unwrap().is_none());
         assert_eq!(seen.lock().unwrap().len(), 1, "queued frames were flushed");
         assert!(Settings::load(&path).preview_mirror, "settings were saved");
+    }
+
+    #[test]
+    fn screen_moves_scale_to_picture_pixels() {
+        // Preview drawn at half size: 10 points on screen = 20 picture pixels.
+        assert_eq!(
+            screen_to_output(egui::vec2(10.0, -4.0), 0.5, false),
+            (20.0, -8.0)
+        );
+    }
+
+    #[test]
+    fn a_mirrored_preview_follows_the_hand() {
+        // The preview is drawn flipped, so a drag to the right moves the
+        // picture left in its own pixels; that shows on screen as rightward.
+        assert_eq!(
+            screen_to_output(egui::vec2(10.0, 6.0), 1.0, true),
+            (-10.0, 6.0)
+        );
     }
 
     #[test]
