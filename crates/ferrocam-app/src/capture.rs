@@ -50,7 +50,7 @@ pub fn keep_running(wanted: bool, running: bool, last_wanted: Instant, now: Inst
 }
 
 /// Receives each captured frame on the capture thread.
-pub type FrameSink = Box<dyn FnMut(Frame) + Send>;
+pub type FrameSink = Box<dyn FnMut(&Frame) + Send>;
 
 pub struct Capture {
     stop: Arc<AtomicBool>,
@@ -116,7 +116,7 @@ impl Capture {
                     match r.read_frame() {
                         Ok(Some(frame)) => {
                             set(&status2, CameraStatus::Running);
-                            sink(frame);
+                            sink(&frame);
                         }
                         Ok(None) => {}
                         Err(e) => {

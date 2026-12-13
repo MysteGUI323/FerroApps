@@ -9,7 +9,7 @@ use eframe::egui;
 use ferrocam_core::{CameraInfo, Frame, Orientation, Rotation, Settings};
 
 use crate::capture::{CameraStatus, Capture, Demand, FrameSink, Target, list_cameras};
-use crate::pipeline::{Outputs, process};
+use crate::pipeline::{Outputs, Want, process};
 use crate::recorder::{Recorder, videos_dir};
 use crate::vcam_link::VcamLink;
 
@@ -18,7 +18,6 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// The newest processed frame, published by the capture thread.
 #[derive(Clone)]
 pub struct Latest {
-    pub preview: Arc<Frame>,
     pub full: Arc<Frame>,
     pub seq: u64,
 }
@@ -45,6 +44,22 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub fn new(settings: Settings, visible: bool) -> Shared {
+        Shared::with_link(settings, visible, VcamLink::new())
+    }
+
+    pub fn with_link(settings: Settings, visible: bool, vcam: VcamLink) -> Shared {
+        Shared {
+            settings: Mutex::new(settings),
+            latest: Mutex::new(None),
+            ctx: OnceLock::new(),
+            recording: Mutex::new(None),
+            record_note: Mutex::new(None),
+            visible: AtomicBool::new(visible),
+            vcam: Mutex::new(vcam),
+        }
+    }
+
     pub fn settings(&self) -> Settings {
         self.settings.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -57,7 +72,7 @@ impl Shared {
     }
 
     /// Feed the recording, if any; stop it cleanly if the picture size changed.
-    fn record(&self, full: &Frame) {
+    fn record(&self, full: &Arc<Frame>) {
         let Ok(mut rec) = self.recording.lock() else {
             return;
         };
@@ -93,29 +108,62 @@ impl Shared {
 }
 
 /// Runs on the capture thread for every webcam frame: transform, feed the
-/// virtual camera, publish for the window. Keeps working while minimized.
+/// virtual camera, publish for the window. Renders only what is in use.
 fn frame_sink(shared: Arc<Shared>) -> FrameSink {
     let mut outputs = Outputs::new();
     let mut seq = 0u64;
-    Box::new(move |frame: Frame| {
-        process(&frame, &shared.settings(), &mut outputs);
-        if let Ok(mut link) = shared.vcam.lock() {
-            link.send(&outputs.vcam);
-        }
-        shared.record(&outputs.full);
-        seq += 1;
-        let latest = Latest {
-            preview: Arc::new(outputs.preview.clone()),
-            full: Arc::new(outputs.full.clone()),
-            seq,
+    Box::new(move |frame: &Frame| {
+        let visible = shared.visible.load(Ordering::Relaxed);
+        let recording = shared.recording.lock().is_ok_and(|r| r.is_some());
+        let mut link = shared.vcam.lock().ok();
+        let watched = link.as_mut().is_some_and(|l| l.reader_active());
+        let want = Want {
+            full: visible || recording,
+            vcam: watched,
         };
-        if let Ok(mut l) = shared.latest.lock() {
-            *l = Some(latest);
+        if let Some(v) = process(frame, &shared.settings(), want, &mut outputs) {
+            if let Some(l) = link.as_mut() {
+                l.send(v);
+            }
         }
-        if let Some(ctx) = shared.ctx.get() {
-            ctx.request_repaint();
+        drop(link);
+        if recording {
+            shared.record(outputs.full());
+        }
+        if visible {
+            seq += 1;
+            let latest = Latest {
+                full: outputs.publish(),
+                seq,
+            };
+            if let Ok(mut l) = shared.latest.lock() {
+                *l = Some(latest);
+            }
+            if let Some(ctx) = shared.ctx.get() {
+                ctx.request_repaint();
+            }
         }
     })
+}
+
+/// BGRA to egui's RGBA in one pass.
+fn to_color_image(f: &Frame) -> egui::ColorImage {
+    let pixels = f
+        .data
+        .chunks_exact(4)
+        .map(|p| egui::Color32::from_rgb(p[2], p[1], p[0]))
+        .collect();
+    egui::ColorImage::new([f.width as usize, f.height as usize], pixels)
+}
+
+/// Texture coordinates for the preview: "mirror my preview only" flips the
+/// drawing, not the picture.
+fn preview_uv(mirror: bool) -> egui::Rect {
+    if mirror {
+        egui::Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0))
+    } else {
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+    }
 }
 
 pub struct FerroCamApp {
@@ -142,15 +190,7 @@ impl FerroCamApp {
         start_hidden: bool,
     ) -> FerroCamApp {
         let settings = Settings::load(&settings_path);
-        let shared = Arc::new(Shared {
-            settings: Mutex::new(settings),
-            latest: Mutex::new(None),
-            ctx: OnceLock::new(),
-            recording: Mutex::new(None),
-            record_note: Mutex::new(None),
-            visible: AtomicBool::new(!start_hidden),
-            vcam: Mutex::new(VcamLink::new()),
-        });
+        let shared = Arc::new(Shared::new(settings, !start_hidden));
         let _ = shared.ctx.set(cc.egui_ctx.clone());
         // Open the camera now, on its own thread: this must not depend on
         // ui(), which does not run while the window is hidden (--tray start).
@@ -384,14 +424,7 @@ impl FerroCamApp {
     fn preview(&mut self, ui: &mut egui::Ui) {
         if let Some(l) = self.latest().filter(|l| l.seq != self.shown_seq) {
             self.shown_seq = l.seq;
-            let mut rgba = l.preview.data.clone();
-            for px in rgba.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [l.preview.width as usize, l.preview.height as usize],
-                &rgba,
-            );
+            let image = to_color_image(&l.full);
             match &mut self.texture {
                 Some(t) => t.set(image, egui::TextureOptions::LINEAR),
                 None => {
@@ -416,10 +449,14 @@ impl FerroCamApp {
                 let [w, h] = t.resolution().map(|v| v as f32);
                 let avail = ui.available_size();
                 let scale = (avail.x / w).min(avail.y / h).max(0.01);
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    t.id(),
-                    egui::vec2(w * scale, h * scale),
-                )));
+                let mirror = self.shared.settings().preview_mirror;
+                ui.add(
+                    egui::Image::new(egui::load::SizedTexture::new(
+                        t.id(),
+                        egui::vec2(w * scale, h * scale),
+                    ))
+                    .uv(preview_uv(mirror)),
+                );
             } else {
                 ui.label("Starting camera…");
             }
@@ -477,5 +514,94 @@ impl Drop for FerroCamApp {
         self.save_if_due(true);
         // Finish any recording before the capture thread stops.
         let _ = self.shared.stop_recording();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared() -> Shared {
+        Shared::with_link(
+            Settings::default(),
+            true,
+            VcamLink::with_name(format!("Local\\FerroCamUiTest-{}-none", std::process::id())),
+        )
+    }
+
+    fn start_fake_recording(s: &Shared, w: u32, h: u32) -> Arc<Mutex<Vec<i64>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let recorder = Recorder::with_encoder(w, h, move |rx| {
+            for (_, ts) in rx {
+                seen2.lock().unwrap().push(ts);
+            }
+            Ok(())
+        });
+        *s.recording.lock().unwrap() = Some(Recording {
+            recorder,
+            started: Instant::now(),
+            path: PathBuf::from("clip.mp4"),
+        });
+        seen
+    }
+
+    #[test]
+    fn record_feeds_the_recorder() {
+        let s = shared();
+        let seen = start_fake_recording(&s, 4, 4);
+        s.record(&Arc::new(Frame::new(4, 4)));
+        s.record(&Arc::new(Frame::new(4, 4)));
+        assert!(s.stop_recording().unwrap().starts_with("Saved"));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(s.recording.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_size_change_stops_the_recording_with_a_note() {
+        let s = shared();
+        start_fake_recording(&s, 4, 4);
+        s.record(&Arc::new(Frame::new(8, 8)));
+        assert!(s.recording.lock().unwrap().is_none());
+        let note = s.record_note.lock().unwrap().clone().unwrap();
+        assert!(note.contains("camera size changed"), "{note}");
+    }
+
+    #[test]
+    fn record_without_a_recording_does_nothing() {
+        let s = shared();
+        s.record(&Arc::new(Frame::new(4, 4)));
+        assert!(s.stop_recording().is_none());
+    }
+
+    #[test]
+    fn camera_is_wanted_while_visible_or_recording() {
+        let s = shared();
+        assert!(s.camera_wanted());
+        s.visible.store(false, Ordering::Relaxed);
+        assert!(!s.camera_wanted(), "hidden, not recording, nobody watching");
+        start_fake_recording(&s, 4, 4);
+        assert!(s.camera_wanted());
+    }
+
+    #[test]
+    fn color_image_swaps_blue_and_red() {
+        let mut f = Frame::new(2, 1);
+        f.data.copy_from_slice(&[1, 2, 3, 255, 10, 20, 30, 255]);
+        let img = to_color_image(&f);
+        assert_eq!(img.resolution(), [2, 1]);
+        assert_eq!(img.pixels()[0], egui::Color32::from_rgb(3, 2, 1));
+        assert_eq!(img.pixels()[1], egui::Color32::from_rgb(30, 20, 10));
+    }
+
+    #[test]
+    fn mirrored_preview_flips_texture_x_only() {
+        let uv = preview_uv(true);
+        assert_eq!((uv.min.x, uv.max.x), (1.0, 0.0));
+        assert_eq!((uv.min.y, uv.max.y), (0.0, 1.0));
+        assert_eq!(
+            preview_uv(false),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+        );
     }
 }

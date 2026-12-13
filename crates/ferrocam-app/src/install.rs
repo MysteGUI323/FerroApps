@@ -15,7 +15,9 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
 };
@@ -28,12 +30,29 @@ use crate::Mode;
 const MF_VERSION: u32 = (0x0002 << 16) | 0x0070;
 const ERROR_CANCELLED: i32 = 1223;
 
+/// A known folder from the shell, never from environment variables (which
+/// whoever starts the elevated process could point anywhere).
+fn known_folder(id: &windows::core::GUID, fallback: &str) -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    unsafe {
+        match SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) {
+            Ok(p) => {
+                let path = p.to_string().map(PathBuf::from);
+                CoTaskMemFree(Some(p.0 as *const c_void));
+                path.unwrap_or_else(|_| PathBuf::from(fallback))
+            }
+            Err(_) => PathBuf::from(fallback),
+        }
+    }
+}
+
 pub fn install_dir() -> PathBuf {
-    std::env::var_os("ProgramW6432")
-        .or_else(|| std::env::var_os("ProgramFiles"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
-        .join("FerroCam")
+    known_folder(
+        &windows::Win32::UI::Shell::FOLDERID_ProgramFiles,
+        r"C:\Program Files",
+    )
+    .join("FerroCam")
 }
 
 pub fn installed_dll() -> PathBuf {
@@ -46,10 +65,11 @@ pub fn installed_exe() -> PathBuf {
 
 /// The all-users Start menu shortcut.
 pub fn start_menu_shortcut() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join(r"Microsoft\Windows\Start Menu\Programs\FerroCam.lnk")
+    known_folder(
+        &windows::Win32::UI::Shell::FOLDERID_CommonPrograms,
+        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+    )
+    .join("FerroCam.lnk")
 }
 
 /// What "Start with Windows" should launch: the installed copy once it
@@ -62,10 +82,6 @@ pub fn launch_target(installed: &Path, current: &Path) -> PathBuf {
     }
 }
 
-fn log_path() -> PathBuf {
-    std::env::temp_dir().join("FerroCam-install.log")
-}
-
 /// Run `--install` or `--uninstall`, elevating first if needed. Returns the exit code.
 pub fn run(mode: Mode) -> i32 {
     let arg = if mode == Mode::Uninstall {
@@ -74,7 +90,13 @@ pub fn run(mode: Mode) -> i32 {
         "--install"
     };
     if !is_elevated() {
-        return relaunch_elevated(arg);
+        // The elevated copy shows its own result; per-user settings are
+        // updated here, in this user's registry hive.
+        let code = relaunch_elevated(arg);
+        if code == 0 {
+            per_user(mode);
+        }
+        return code;
     }
     let result = if mode == Mode::Uninstall {
         uninstall()
@@ -85,9 +107,36 @@ pub fn run(mode: Mode) -> i32 {
         Ok(msg) => (0, msg),
         Err(msg) => (1, format!("FerroCam {arg} failed: {msg}")),
     };
-    let _ = fs::write(log_path(), &text);
+    if code == 0 {
+        per_user(mode);
+    }
     println!("{text}");
+    show_message(&text, code != 0);
     code
+}
+
+/// Per-user part: "Start with Windows" follows the installed copy, or goes away.
+fn per_user(mode: Mode) {
+    use crate::tray::{RUN_VALUE, is_start_with_windows, set_start_with_windows};
+    if mode == Mode::Uninstall {
+        let _ = set_start_with_windows(false, RUN_VALUE);
+    } else if is_start_with_windows(RUN_VALUE) {
+        let _ = set_start_with_windows(true, RUN_VALUE);
+    }
+}
+
+fn show_message(text: &str, error: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+    };
+    let icon = if error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), w!("FerroCam"), MB_OK | icon);
+    }
 }
 
 fn is_elevated() -> bool {
@@ -115,7 +164,6 @@ fn relaunch_elevated(arg: &str) -> i32 {
     let Ok(exe) = std::env::current_exe() else {
         return 1;
     };
-    let _ = fs::remove_file(log_path());
     let file = HSTRING::from(exe.as_os_str());
     let params = HSTRING::from(arg);
     let mut info = SHELLEXECUTEINFOW {
@@ -128,7 +176,9 @@ fn relaunch_elevated(arg: &str) -> i32 {
         ..Default::default()
     };
     if unsafe { ShellExecuteExW(&mut info) }.is_err() {
-        println!("FerroCam {arg}: administrator permission was declined.");
+        let text = format!("FerroCam {arg}: administrator permission was declined.");
+        println!("{text}");
+        show_message(&text, true);
         return ERROR_CANCELLED;
     }
     let mut code = 1u32;
@@ -136,9 +186,6 @@ fn relaunch_elevated(arg: &str) -> i32 {
         WaitForSingleObject(info.hProcess, INFINITE);
         let _ = GetExitCodeProcess(info.hProcess, &mut code);
         let _ = CloseHandle(info.hProcess);
-    }
-    if let Ok(text) = fs::read_to_string(log_path()) {
-        println!("{text}");
     }
     code as i32
 }
@@ -152,12 +199,10 @@ fn install() -> Result<String, String> {
     fs::create_dir_all(install_dir())
         .map_err(|e| format!("create {}: {e}", install_dir().display()))?;
     let dst = installed_dll();
-    replace_file(&src, &dst)?;
+    let dll_aside = replace_file(&src, &dst)? == Replaced::MovedAside;
     // The app itself, so the Start menu and Start with Windows have a stable path.
     let exe_dst = installed_exe();
-    if !same_path(&exe, &exe_dst) {
-        replace_file(&exe, &exe_dst)?;
-    }
+    replace_file(&exe, &exe_dst)?;
     call_export(&dst, b"DllRegisterServer\0")?;
     with_virtual_camera(|cam| unsafe { cam.Start(None) })
         .map_err(|e| format!("create virtual camera: {e}"))?;
@@ -165,16 +210,15 @@ fn install() -> Result<String, String> {
     if let Err(e) = create_shortcut(&start_menu_shortcut(), &exe_dst) {
         notes.push(format!("Start menu shortcut not created: {e}"));
     }
-    // An existing Start with Windows entry now points at the installed copy.
-    if crate::tray::is_start_with_windows(crate::tray::RUN_VALUE) {
-        let _ = crate::tray::set_start_with_windows(true, crate::tray::RUN_VALUE);
-    }
     let mut msg = format!(
         "FerroCam installed to {}: camera registered, Start menu shortcut added.",
         install_dir().display()
     );
     for n in notes {
         msg.push_str(&format!(" ({n})"));
+    }
+    if dll_aside {
+        msg.push_str(" Restart Windows so Discord gets the new camera version.");
     }
     Ok(msg)
 }
@@ -191,7 +235,6 @@ fn uninstall() -> Result<String, String> {
         }
     }
     let _ = fs::remove_file(start_menu_shortcut());
-    let _ = crate::tray::set_start_with_windows(false, crate::tray::RUN_VALUE);
     let dir = install_dir();
     if dir.exists() && fs::remove_dir_all(&dir).is_err() {
         delete_on_reboot(&dir);
@@ -207,23 +250,37 @@ fn uninstall() -> Result<String, String> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replaced {
+    Copied,
+    /// `dst` was in use, so it was renamed and deleted at the next restart.
+    MovedAside,
+}
+
 /// Copy `src` over `dst`. If Frame Server still has `dst` loaded, move it aside
 /// (allowed for a loaded DLL) and delete the old copy after the next restart.
-fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+fn replace_file(src: &Path, dst: &Path) -> Result<Replaced, String> {
+    if same_path(src, dst) {
+        return Ok(Replaced::Copied); // e.g. --install run from the installed copy
+    }
     if fs::copy(src, dst).is_ok() {
-        return Ok(());
+        return Ok(Replaced::Copied);
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let ext = dst.extension().and_then(|e| e.to_str()).unwrap_or("bin");
-    let aside = dst.with_extension(format!("{ext}.old{stamp}"));
+    let aside = aside_path(dst, stamp);
     fs::rename(dst, &aside).map_err(|e| format!("replace {}: {e}", dst.display()))?;
     delete_on_reboot(&aside);
     fs::copy(src, dst)
-        .map(|_| ())
+        .map(|_| Replaced::MovedAside)
         .map_err(|e| format!("copy to {}: {e}", dst.display()))
+}
+
+fn aside_path(dst: &Path, stamp: u64) -> PathBuf {
+    let ext = dst.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    dst.with_extension(format!("{ext}.old{stamp}"))
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -265,27 +322,45 @@ fn create_shortcut(lnk: &Path, target: &Path) -> Result<(), String> {
 }
 
 fn delete_on_reboot(path: &Path) {
-    if path.is_dir() {
+    for p in reboot_delete_list(path) {
+        let _ = unsafe {
+            MoveFileExW(
+                &HSTRING::from(p.as_os_str()),
+                None,
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            )
+        };
+    }
+}
+
+/// Everything under `path`, children before their folder. Links and
+/// junctions are listed themselves but never followed, so a planted link
+/// can't send files outside the folder to the delete list.
+fn reboot_delete_list(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let is_real_dir =
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+    if is_real_dir {
         if let Ok(entries) = fs::read_dir(path) {
             for e in entries.flatten() {
-                delete_on_reboot(&e.path());
+                out.extend(reboot_delete_list(&e.path()));
             }
         }
     }
-    let _ = unsafe {
-        MoveFileExW(
-            &HSTRING::from(path.as_os_str()),
-            None,
-            MOVEFILE_DELAY_UNTIL_REBOOT,
-        )
-    };
+    out.push(path.to_path_buf());
+    out
 }
 
 /// Load the DLL and call one of its exported registration functions.
 fn call_export(dll: &Path, name: &[u8]) -> Result<(), String> {
     unsafe {
-        let module = LoadLibraryW(&HSTRING::from(dll.as_os_str()))
-            .map_err(|e| format!("load {}: {e}", dll.display()))?;
+        // Its own folder and System32 only: no current-directory or PATH lookups.
+        let module = LoadLibraryExW(
+            &HSTRING::from(dll.as_os_str()),
+            None,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+        .map_err(|e| format!("load {}: {e}", dll.display()))?;
         let result = match GetProcAddress(module, PCSTR(name.as_ptr())) {
             Some(f) => {
                 let f: extern "system" fn() -> HRESULT = std::mem::transmute(f);
@@ -364,6 +439,92 @@ mod tests {
         assert_eq!(launch_target(&installed, &dev), dev, "not installed yet");
         std::fs::write(&installed, b"x").unwrap();
         assert_eq!(launch_target(&installed, &dev), installed);
+    }
+
+    #[test]
+    fn install_dir_ignores_environment_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let saved: Vec<_> = ["ProgramW6432", "ProgramFiles", "ProgramData"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        // SAFETY: test-only; restored below.
+        unsafe {
+            for (k, _) in &saved {
+                std::env::set_var(k, tmp.path());
+            }
+        }
+        let (dir, lnk) = (install_dir(), start_menu_shortcut());
+        unsafe {
+            for (k, v) in &saved {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        assert!(
+            !dir.starts_with(tmp.path()),
+            "install dir followed the environment: {dir:?}"
+        );
+        assert!(
+            !lnk.starts_with(tmp.path()),
+            "shortcut followed the environment: {lnk:?}"
+        );
+    }
+
+    #[test]
+    fn replacing_a_file_with_itself_keeps_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("FerroCam.exe");
+        std::fs::write(&f, b"app").unwrap();
+        assert_eq!(replace_file(&f, &f), Ok(Replaced::Copied));
+        assert_eq!(std::fs::read(&f).unwrap(), b"app");
+    }
+
+    #[test]
+    fn replace_overwrites_an_unlocked_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("new.dll"), tmp.path().join("old.dll"));
+        std::fs::write(&src, b"new").unwrap();
+        std::fs::write(&dst, b"old").unwrap();
+        assert_eq!(replace_file(&src, &dst), Ok(Replaced::Copied));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"new");
+    }
+
+    #[test]
+    fn aside_name_keeps_the_extension() {
+        let p = aside_path(Path::new(r"C:\x\ferrocam_vcam.dll"), 123);
+        assert_eq!(p, PathBuf::from(r"C:\x\ferrocam_vcam.dll.old123"));
+    }
+
+    #[test]
+    fn reboot_delete_does_not_follow_junctions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("precious.txt"), b"keep").unwrap();
+        let dir = tmp.path().join("FerroCam");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.dll"), b"x").unwrap();
+        let junction = dir.join("link");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J failed");
+        let list = reboot_delete_list(&dir);
+        assert!(list.contains(&dir.join("a.dll")));
+        assert!(list.contains(&junction), "the junction itself is removed");
+        assert!(
+            !list.iter().any(|p| p.ends_with("precious.txt")),
+            "followed the junction: {list:?}"
+        );
+        assert_eq!(list.last(), Some(&dir), "children come before the folder");
     }
 
     #[test]
