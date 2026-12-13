@@ -36,7 +36,7 @@ pub fn save_png(f: &Frame, dir: &Path, t: NaiveDateTime) -> io::Result<PathBuf> 
     fs::create_dir_all(dir)?;
     let path = unique_path(dir, t, "png");
     let mut rgba = f.data.clone();
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     image::save_buffer(

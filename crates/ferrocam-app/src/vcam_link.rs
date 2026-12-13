@@ -61,10 +61,10 @@ impl VcamLink {
     /// drop it and look for the section again at most once a second.
     pub fn send(&mut self, f: &Frame) {
         self.attach_if_due();
-        if let Some((_, view)) = &self.view {
-            if let Ok(mut w) = unsafe { FrameWriter::from_raw(view.Value as *mut u8, SHM_SIZE) } {
-                w.write(f, now_100ns());
-            }
+        if let Some((_, view)) = &self.view
+            && let Ok(mut w) = unsafe { FrameWriter::from_raw(view.Value as *mut u8, SHM_SIZE) }
+        {
+            w.write(f, now_100ns());
         }
     }
 }

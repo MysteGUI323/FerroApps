@@ -58,7 +58,7 @@ mod tests {
 
     fn solid(b: u8, g: u8, r: u8) -> Frame {
         let mut f = Frame::new(2, 2);
-        for p in f.data.chunks_exact_mut(4) {
+        for p in f.data.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&[b, g, r, 255]);
         }
         f

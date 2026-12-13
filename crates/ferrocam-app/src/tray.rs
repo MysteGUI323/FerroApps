@@ -116,9 +116,11 @@ pub fn show_window(hwnd: isize, ctx: &eframe::egui::Context) {
     ctx.request_repaint();
 }
 
+/// Showing on screen: not hidden in the tray and not minimized.
 pub fn is_window_visible(hwnd: isize) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-    unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool()
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let h = HWND(hwnd as *mut _);
+    unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
 }
 
 /// Hide the window if it is showing (Win32, see `show_window`).

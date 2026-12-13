@@ -229,10 +229,10 @@ fn uninstall() -> Result<String, String> {
         notes.push(format!("virtual camera removal: {e}"));
     }
     let dll = installed_dll();
-    if dll.exists() {
-        if let Err(e) = call_export(&dll, b"DllUnregisterServer\0") {
-            notes.push(e);
-        }
+    if dll.exists()
+        && let Err(e) = call_export(&dll, b"DllUnregisterServer\0")
+    {
+        notes.push(e);
     }
     let _ = fs::remove_file(start_menu_shortcut());
     let dir = install_dir();
@@ -340,11 +340,9 @@ fn reboot_delete_list(path: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let is_real_dir =
         fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
-    if is_real_dir {
-        if let Ok(entries) = fs::read_dir(path) {
-            for e in entries.flatten() {
-                out.extend(reboot_delete_list(&e.path()));
-            }
+    if is_real_dir && let Ok(entries) = fs::read_dir(path) {
+        for e in entries.flatten() {
+            out.extend(reboot_delete_list(&e.path()));
         }
     }
     out.push(path.to_path_buf());

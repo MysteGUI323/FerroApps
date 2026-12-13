@@ -33,6 +33,7 @@ pub enum Target {
     /// every retry, so a camera plugged in later is picked up).
     Auto(Option<String>),
     /// Exactly this camera (the user picked it).
+    #[cfg_attr(not(test), expect(dead_code))]
     Exact(String),
 }
 
@@ -44,13 +45,43 @@ pub type Demand = Arc<dyn Fn() -> bool + Send + Sync>;
 const GRACE: Duration = Duration::from_secs(5);
 const DEMAND_CHECK: Duration = Duration::from_millis(250);
 
-/// Run the webcam while it is wanted, and for `GRACE` after it last was.
-pub fn keep_running(wanted: bool, running: bool, last_wanted: Instant, now: Instant) -> bool {
-    wanted || (running && now.duration_since(last_wanted) < GRACE)
+/// Run the webcam while it is wanted, and for `grace` after it last was.
+pub fn keep_running(
+    wanted: bool,
+    running: bool,
+    last_wanted: Instant,
+    now: Instant,
+    grace: Duration,
+) -> bool {
+    wanted || (running && now.duration_since(last_wanted) < grace)
 }
 
 /// Receives each captured frame on the capture thread.
 pub type FrameSink = Box<dyn FnMut(&Frame) + Send>;
+
+/// An open camera: fills the frame it is given (resizing it if needed).
+/// Returns false for a gap with no picture.
+pub(crate) trait Source {
+    fn read_into(&mut self, f: &mut Frame) -> windows::core::Result<bool>;
+}
+
+/// Opens the camera for a target, on the capture thread.
+pub(crate) type Opener =
+    Box<dyn FnMut(&Target) -> Result<(Box<dyn Source>, String), String> + Send>;
+
+/// How the capture loop paces itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Timing {
+    pub grace: Duration,
+    pub retry: Duration,
+    pub check: Duration,
+}
+
+const TIMING: Timing = Timing {
+    grace: GRACE,
+    retry: RETRY,
+    check: DEMAND_CHECK,
+};
 
 pub struct Capture {
     stop: Arc<AtomicBool>,
@@ -64,7 +95,20 @@ impl Capture {
     /// and on any failure (busy, unplugged, privacy switch, no camera) reports
     /// it in `status()` and retries every 2 seconds. Runs whether or not the
     /// window is visible.
-    pub fn start(target: Target, mut sink: FrameSink, demand: Demand) -> Capture {
+    pub fn start(target: Target, sink: FrameSink, demand: Demand) -> Capture {
+        let opener: Opener = Box::new(|t: &Target| {
+            open_target(t).map(|(r, id)| (Box::new(r) as Box<dyn Source>, id))
+        });
+        Capture::start_with(target, sink, demand, opener, TIMING)
+    }
+
+    pub(crate) fn start_with(
+        target: Target,
+        mut sink: FrameSink,
+        demand: Demand,
+        mut open: Opener,
+        timing: Timing,
+    ) -> Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(CameraStatus::Starting));
         let current = Arc::new(Mutex::new(None));
@@ -73,37 +117,40 @@ impl Capture {
             .name("ferrocam-capture".into())
             .spawn(move || {
                 let _mf = MfSession::start();
-                let mut reader: Option<Reader> = None;
+                let mut source: Option<Box<dyn Source>> = None;
+                // One buffer for every frame; the sink borrows it.
+                let mut frame = Frame::new(0, 0);
                 let mut retry_at = Instant::now();
                 let (mut last_wanted, mut next_check, mut run) =
                     (Instant::now(), Instant::now(), false);
                 while !stop2.load(Ordering::Relaxed) {
                     let now = Instant::now();
                     if now >= next_check {
-                        next_check = now + DEMAND_CHECK;
+                        next_check = now + timing.check;
                         let wanted = demand();
                         if wanted {
                             last_wanted = now;
                         }
-                        run = keep_running(wanted, reader.is_some(), last_wanted, now);
+                        run =
+                            keep_running(wanted, source.is_some(), last_wanted, now, timing.grace);
                     }
                     if !run {
                         // Release the webcam (and its light) until something needs it.
-                        reader = None;
+                        source = None;
                         set(&status2, CameraStatus::Paused);
                         retry_at = now;
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(timing.check.min(Duration::from_millis(100)));
                         continue;
                     }
-                    let Some(r) = reader.as_mut() else {
+                    let Some(src) = source.as_mut() else {
                         if Instant::now() < retry_at {
-                            std::thread::sleep(Duration::from_millis(100));
+                            std::thread::sleep(timing.retry.min(Duration::from_millis(100)));
                             continue;
                         }
-                        retry_at = Instant::now() + RETRY;
-                        match open_target(&target) {
-                            Ok((r, id)) => {
-                                reader = Some(r);
+                        retry_at = Instant::now() + timing.retry;
+                        match open(&target) {
+                            Ok((s, id)) => {
+                                source = Some(s);
                                 put(&current2, Some(id));
                             }
                             Err(msg) => {
@@ -113,12 +160,12 @@ impl Capture {
                         }
                         continue;
                     };
-                    match r.read_frame() {
-                        Ok(Some(frame)) => {
+                    match src.read_into(&mut frame) {
+                        Ok(true) => {
                             set(&status2, CameraStatus::Running);
                             sink(&frame);
                         }
-                        Ok(None) => {}
+                        Ok(false) => {}
                         Err(e) => {
                             set(
                                 &status2,
@@ -127,8 +174,8 @@ impl Capture {
                                     e.message()
                                 )),
                             );
-                            reader = None;
-                            retry_at = Instant::now() + RETRY;
+                            source = None;
+                            retry_at = Instant::now() + timing.retry;
                         }
                     }
                 }
@@ -185,10 +232,10 @@ fn put(slot: &Mutex<Option<String>>, value: Option<String>) {
 }
 
 fn set(status: &Mutex<CameraStatus>, value: CameraStatus) {
-    if let Ok(mut s) = status.lock() {
-        if *s != value {
-            *s = value;
-        }
+    if let Ok(mut s) = status.lock()
+        && *s != value
+    {
+        *s = value;
     }
 }
 
@@ -264,6 +311,34 @@ pub fn list_cameras() -> windows::core::Result<Vec<CameraInfo>> {
     Ok(list)
 }
 
+/// The user-facing reason a camera didn't open.
+fn open_error_message(e: &windows::core::Error) -> String {
+    if e.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+        "Windows is blocking camera access. Turn on Settings > Privacy & security > Camera > \
+         Let desktop apps access your camera."
+            .into()
+    } else {
+        format!(
+            "Can't open the camera (it may be in use by another app): {}",
+            e.message()
+        )
+    }
+}
+
+/// The native mode to use: the largest picture at 30 fps or more, else the
+/// largest overall. Modes are (width, height, fps numerator, denominator).
+fn best_mode(modes: &[(u32, u32, u32, u32)]) -> Option<usize> {
+    modes
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, (w, h, num, den))| {
+            let fast = *den != 0 && *num as f64 / *den as f64 >= 29.9;
+            // Earlier modes win ties.
+            (fast, *w as u64 * *h as u64, std::cmp::Reverse(*i))
+        })
+        .map(|(i, _)| i)
+}
+
 struct Reader {
     reader: IMFSourceReader,
     width: u32,
@@ -276,12 +351,7 @@ fn unpack(v: u64) -> (u32, u32) {
 
 impl Reader {
     fn open(id: &str) -> Result<Reader, String> {
-        Self::try_open(id).map_err(|e| {
-            format!(
-                "Can't open the camera (it may be in use by another app): {}",
-                e.message()
-            )
-        })
+        Self::try_open(id).map_err(|e| open_error_message(&e))
     }
 
     fn try_open(id: &str) -> windows::core::Result<Reader> {
@@ -298,22 +368,16 @@ impl Reader {
             rattrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
             let reader = MFCreateSourceReaderFromMediaSource(&source, &rattrs)?;
 
-            // Largest native size at 30 fps or more (largest overall if none).
-            let mut best: Option<(bool, u64, IMFMediaType)> = None;
-            for i in 0.. {
-                let Ok(t) = reader.GetNativeMediaType(STREAM, i) else {
-                    break;
-                };
+            let mut types = Vec::new();
+            let mut modes = Vec::new();
+            while let Ok(t) = reader.GetNativeMediaType(STREAM, types.len() as u32) {
                 let (w, h) = unpack(t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0));
                 let (num, den) = unpack(t.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0));
-                let fast = den != 0 && num as f64 / den as f64 >= 29.9;
-                let key = (fast, w as u64 * h as u64);
-                if best.as_ref().is_none_or(|(f, a, _)| key > (*f, *a)) {
-                    best = Some((key.0, key.1, t));
-                }
+                modes.push((w, h, num, den));
+                types.push(t);
             }
-            if let Some((_, _, t)) = &best {
-                let _ = reader.SetCurrentMediaType(STREAM, None, t);
+            if let Some(i) = best_mode(&modes) {
+                let _ = reader.SetCurrentMediaType(STREAM, None, &types[i]);
             }
             let out = MFCreateMediaType()?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -336,8 +400,8 @@ impl Reader {
         Ok(())
     }
 
-    /// One frame as top-down BGRA with opaque alpha; `None` for a gap.
-    fn read_frame(&mut self) -> windows::core::Result<Option<Frame>> {
+    /// One frame as top-down BGRA with opaque alpha into `frame`; false for a gap.
+    fn read_frame(&mut self, frame: &mut Frame) -> windows::core::Result<bool> {
         let (mut flags, mut sample) = (0u32, None);
         unsafe {
             self.reader
@@ -354,10 +418,12 @@ impl Reader {
             self.refresh_size()?;
         }
         let Some(sample) = sample else {
-            return Ok(None);
+            return Ok(false);
         };
         let (w, h) = (self.width as usize, self.height as usize);
-        let mut frame = Frame::new(self.width, self.height);
+        if (frame.width, frame.height) != (self.width, self.height) {
+            *frame = Frame::new(self.width, self.height);
+        }
         unsafe {
             let buffer = sample.GetBufferByIndex(0)?;
             if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
@@ -384,10 +450,16 @@ impl Reader {
                 let _ = buffer.Unlock();
             }
         }
-        for px in frame.data.chunks_exact_mut(4) {
+        for px in frame.data.as_chunks_mut::<4>().0 {
             px[3] = 255; // RGB32 leaves alpha undefined
         }
-        Ok(Some(frame))
+        Ok(true)
+    }
+}
+
+impl Source for Reader {
+    fn read_into(&mut self, f: &mut Frame) -> windows::core::Result<bool> {
+        self.read_frame(f)
     }
 }
 
@@ -403,7 +475,7 @@ mod tests {
     fn no_demand_pauses_without_opening() {
         let cap = Capture::start(
             Target::Exact("not-a-real-device".into()),
-            Box::new(|_| {}),
+            Box::new(|_: &Frame| {}),
             Arc::new(|| false),
         );
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -421,21 +493,29 @@ mod tests {
     fn keep_running_policy() {
         let t0 = Instant::now();
         // Wanted: always run.
-        assert!(keep_running(true, false, t0, t0));
+        assert!(keep_running(true, false, t0, t0, GRACE));
         // Not wanted and not running: stay off.
-        assert!(!keep_running(false, false, t0, t0 + Duration::from_secs(1)));
-        // Not wanted but running: keep going through the 5 s grace period, then stop.
+        assert!(!keep_running(
+            false,
+            false,
+            t0,
+            t0 + Duration::from_secs(1),
+            GRACE
+        ));
+        // Not wanted but running: keep going through the grace period, then stop.
         assert!(keep_running(
             false,
             true,
             t0,
-            t0 + Duration::from_millis(4_900)
+            t0 + Duration::from_millis(4_900),
+            GRACE
         ));
         assert!(!keep_running(
             false,
             true,
             t0,
-            t0 + Duration::from_millis(5_100)
+            t0 + Duration::from_millis(5_100),
+            GRACE
         ));
     }
 
@@ -444,7 +524,7 @@ mod tests {
         // Opening never fails up front: the thread retries and reports status.
         let cap = Capture::start(
             Target::Exact("not-a-real-device".into()),
-            Box::new(|_| {}),
+            Box::new(|_: &Frame| {}),
             always(),
         );
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -463,7 +543,7 @@ mod tests {
     fn dropping_a_retrying_capture_returns_promptly() {
         let cap = Capture::start(
             Target::Exact("not-a-real-device".into()),
-            Box::new(|_| {}),
+            Box::new(|_: &Frame| {}),
             always(),
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -473,6 +553,167 @@ mod tests {
             t.elapsed() < Duration::from_secs(1),
             "drop took {:?}",
             t.elapsed()
+        );
+    }
+
+    /// A camera that hands out numbered frames and can fail on demand.
+    struct FakeCam {
+        n: u8,
+        fail_first_read: bool,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Source for FakeCam {
+        fn read_into(&mut self, f: &mut Frame) -> windows::core::Result<bool> {
+            std::thread::sleep(Duration::from_millis(5));
+            if std::mem::take(&mut self.fail_first_read) {
+                return Err(windows::Win32::Foundation::E_FAIL.into());
+            }
+            if (f.width, f.height) != (4, 2) {
+                *f = Frame::new(4, 2);
+            }
+            self.n = self.n.wrapping_add(1);
+            f.data.fill(self.n);
+            Ok(true)
+        }
+    }
+
+    impl Drop for FakeCam {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+
+    const FAST: Timing = Timing {
+        grace: Duration::from_millis(300),
+        retry: Duration::from_millis(50),
+        check: Duration::from_millis(20),
+    };
+
+    fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn fake_opener(
+        opens: Arc<std::sync::atomic::AtomicU32>,
+        fail_first: bool,
+        dropped: Arc<AtomicBool>,
+    ) -> Opener {
+        Box::new(move |_| {
+            let k = opens.fetch_add(1, Ordering::Relaxed);
+            dropped.store(false, Ordering::Relaxed);
+            Ok((
+                Box::new(FakeCam {
+                    n: 0,
+                    fail_first_read: fail_first && k == 0,
+                    dropped: dropped.clone(),
+                }) as Box<dyn Source>,
+                "fake".to_string(),
+            ))
+        })
+    }
+
+    #[test]
+    fn frames_reach_the_sink_in_one_reused_buffer() {
+        let ptrs = Arc::new(Mutex::new(Vec::new()));
+        let p2 = ptrs.clone();
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cap = Capture::start_with(
+            Target::Exact("fake".into()),
+            Box::new(move |f: &Frame| p2.lock().unwrap().push(f.data.as_ptr() as usize)),
+            always(),
+            fake_opener(opens, false, Arc::new(AtomicBool::new(false))),
+            FAST,
+        );
+        wait_for("frames", || ptrs.lock().unwrap().len() >= 5);
+        assert_eq!(cap.status(), CameraStatus::Running);
+        assert_eq!(cap.current_id().as_deref(), Some("fake"));
+        let p = ptrs.lock().unwrap();
+        assert!(
+            p.windows(2).all(|w| w[0] == w[1]),
+            "a new frame buffer per frame"
+        );
+    }
+
+    #[test]
+    fn a_read_error_reopens_the_camera() {
+        let frames = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let f2 = frames.clone();
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let _cap = Capture::start_with(
+            Target::Exact("fake".into()),
+            Box::new(move |_: &Frame| {
+                f2.fetch_add(1, Ordering::Relaxed);
+            }),
+            always(),
+            fake_opener(opens.clone(), true, Arc::new(AtomicBool::new(false))),
+            FAST,
+        );
+        wait_for("frames after the reopen", || {
+            frames.load(Ordering::Relaxed) >= 3
+        });
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn the_camera_is_released_after_the_grace_period() {
+        let wanted = Arc::new(AtomicBool::new(true));
+        let w2 = wanted.clone();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cap = Capture::start_with(
+            Target::Exact("fake".into()),
+            Box::new(|_: &Frame| {}),
+            Arc::new(move || w2.load(Ordering::Relaxed)),
+            fake_opener(opens, false, dropped.clone()),
+            FAST,
+        );
+        wait_for("running", || cap.status() == CameraStatus::Running);
+        wanted.store(false, Ordering::Relaxed);
+        let released_at = Instant::now();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            cap.status(),
+            CameraStatus::Running,
+            "released before the grace period"
+        );
+        wait_for("paused", || cap.status() == CameraStatus::Paused);
+        assert!(released_at.elapsed() >= FAST.grace);
+        assert!(dropped.load(Ordering::Relaxed), "the camera was not closed");
+    }
+
+    #[test]
+    fn privacy_block_gets_a_settings_hint() {
+        let msg = open_error_message(&windows::Win32::Foundation::E_ACCESSDENIED.into());
+        assert!(msg.contains("Privacy & security"), "{msg}");
+        let other = open_error_message(&windows::Win32::Foundation::E_FAIL.into());
+        assert!(other.contains("in use by another app"), "{other}");
+    }
+
+    #[test]
+    fn best_mode_prefers_30fps_then_size() {
+        // (width, height, fps numerator, denominator)
+        let modes = [
+            (1920, 1080, 15, 1),
+            (1280, 720, 30, 1),
+            (640, 480, 30, 1),
+            (1280, 720, 30000, 1001),
+        ];
+        assert_eq!(best_mode(&modes), Some(1));
+        assert_eq!(
+            best_mode(&[(640, 480, 15, 1), (320, 240, 15, 1)]),
+            Some(0),
+            "largest when none is fast"
+        );
+        assert_eq!(best_mode(&[]), None);
+        assert_eq!(
+            best_mode(&[(640, 480, 30, 0)]),
+            Some(0),
+            "a zero denominator is just slow"
         );
     }
 

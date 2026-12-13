@@ -206,6 +206,7 @@ fn encode(
 }
 
 /// Length of a media file in 100 ns units.
+#[cfg(test)]
 pub fn media_duration(path: &Path) -> Result<u64> {
     let _mf = MfSession::start();
     unsafe {

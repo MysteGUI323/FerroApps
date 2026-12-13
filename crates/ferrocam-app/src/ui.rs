@@ -121,10 +121,10 @@ fn frame_sink(shared: Arc<Shared>) -> FrameSink {
             full: visible || recording,
             vcam: watched,
         };
-        if let Some(v) = process(frame, &shared.settings(), want, &mut outputs) {
-            if let Some(l) = link.as_mut() {
-                l.send(v);
-            }
+        if let Some(v) = process(frame, &shared.settings(), want, &mut outputs)
+            && let Some(l) = link.as_mut()
+        {
+            l.send(v);
         }
         drop(link);
         if recording {
@@ -146,11 +146,25 @@ fn frame_sink(shared: Arc<Shared>) -> FrameSink {
     })
 }
 
+/// Windows is ending the session: close the recording file properly and save
+/// the settings before the process is killed.
+pub fn on_end_session(shared: &Shared, settings_path: &std::path::Path) {
+    let _ = shared.stop_recording();
+    let _ = shared.settings().save(settings_path);
+}
+
+/// Changed settings are written once they have been still for `SAVE_DEBOUNCE`.
+fn save_due(dirty_since: Option<Instant>, now: Instant, force: bool) -> bool {
+    dirty_since.is_some_and(|t| force || now.duration_since(t) >= SAVE_DEBOUNCE)
+}
+
 /// BGRA to egui's RGBA in one pass.
 fn to_color_image(f: &Frame) -> egui::ColorImage {
     let pixels = f
         .data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| egui::Color32::from_rgb(p[2], p[1], p[0]))
         .collect();
     egui::ColorImage::new([f.width as usize, f.height as usize], pixels)
@@ -205,6 +219,9 @@ impl FerroCamApp {
             demand.clone(),
         ));
         let hwnd = window_handle(cc);
+        if let Some(h) = hwnd {
+            crate::window::install(h, shared.clone(), settings_path.clone());
+        }
         let tray = hwnd.and_then(|h| {
             crate::tray::create(
                 h,
@@ -246,8 +263,9 @@ impl FerroCamApp {
 
     fn switch_camera(&mut self, id: String) {
         self.capture = None; // release the old camera first
+        // Prefer this camera, but fall back to another if it goes away.
         self.capture = Some(Capture::start(
-            Target::Exact(id),
+            Target::Auto(Some(id)),
             frame_sink(self.shared.clone()),
             self.demand.clone(),
         ));
@@ -264,8 +282,8 @@ impl FerroCamApp {
     }
 
     fn save_if_due(&mut self, force: bool) {
-        if let Some(t) = self.dirty_since {
-            if force || t.elapsed() >= SAVE_DEBOUNCE {
+        if save_due(self.dirty_since, Instant::now(), force) {
+            {
                 let _ = self.shared.settings().save(&self.settings_path);
                 self.dirty_since = None;
             }
@@ -293,11 +311,11 @@ impl FerroCamApp {
         if combo.response.clicked() {
             self.cameras = list_cameras().unwrap_or_default(); // pick up newly plugged cameras
         }
-        if choice != self.selected {
-            if let Some(cam) = choice.and_then(|i| self.cameras.get(i)).cloned() {
-                self.selected = choice;
-                self.switch_camera(cam.id);
-            }
+        if choice != self.selected
+            && let Some(cam) = choice.and_then(|i| self.cameras.get(i)).cloned()
+        {
+            self.selected = choice;
+            self.switch_camera(cam.id);
         }
         ui.separator();
 
@@ -351,7 +369,16 @@ impl FerroCamApp {
                     ))
                     .clicked()
                 {
-                    self.note = self.shared.stop_recording().map(|m| (m, Instant::now()));
+                    // Flushing the encoder can take a moment; don't freeze the window.
+                    let shared = self.shared.clone();
+                    std::thread::spawn(move || {
+                        if let Some(msg) = shared.stop_recording()
+                            && let Ok(mut n) = shared.record_note.lock()
+                        {
+                            *n = Some(msg);
+                        }
+                    });
+                    self.note = Some(("Saving the recording…".into(), Instant::now()));
                 }
             }
             None => {
@@ -369,15 +396,22 @@ impl FerroCamApp {
         {
             self.note = Some((msg, Instant::now()));
         }
-        if let Some((text, at)) = &self.note {
-            if at.elapsed() < Duration::from_secs(3) {
-                ui.label(text);
-            }
+        if let Some((text, at)) = &self.note
+            && at.elapsed() < Duration::from_secs(3)
+        {
+            ui.label(text);
         }
     }
 
+    /// The newest picture, only while the camera is actually running (not an
+    /// old frame left from before a pause or an unplug).
     fn latest(&self) -> Option<Latest> {
-        self.shared.latest.lock().ok().and_then(|l| l.clone())
+        let live = self
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.status() == CameraStatus::Running);
+        live.then(|| self.shared.latest.lock().ok().and_then(|l| l.clone()))
+            .flatten()
     }
 
     fn start_recording(&mut self) {
@@ -402,7 +436,13 @@ impl FerroCamApp {
                     });
                 }
             }
-            Err(e) => self.note = Some((format!("Couldn't start recording: {e}"), Instant::now())),
+            Err(e) => {
+                // Don't leave an empty file behind.
+                if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                self.note = Some((format!("Couldn't start recording: {e}"), Instant::now()))
+            }
         }
     }
 
@@ -493,6 +533,8 @@ impl eframe::App for FerroCamApp {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.shared.visible.store(false, Ordering::Relaxed);
+            // The tray's Quit may come long after this; keep the settings safe.
+            self.save_if_due(true);
         } else if self.hide_until.is_none() {
             // ui() runs while the window shows (also after a second launch
             // brought it forward from another process).
@@ -582,6 +624,29 @@ mod tests {
         assert!(!s.camera_wanted(), "hidden, not recording, nobody watching");
         start_fake_recording(&s, 4, 4);
         assert!(s.camera_wanted());
+    }
+
+    #[test]
+    fn settings_save_after_the_debounce_or_when_forced() {
+        let t0 = Instant::now();
+        assert!(!save_due(None, t0, true), "nothing changed");
+        assert!(!save_due(Some(t0), t0 + Duration::from_millis(100), false));
+        assert!(save_due(Some(t0), t0 + SAVE_DEBOUNCE, false));
+        assert!(save_due(Some(t0), t0, true));
+    }
+
+    #[test]
+    fn ending_the_session_finishes_the_recording_and_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        let s = shared();
+        s.settings.lock().unwrap().preview_mirror = true;
+        let seen = start_fake_recording(&s, 4, 4);
+        s.record(&Arc::new(Frame::new(4, 4)));
+        on_end_session(&s, &path);
+        assert!(s.recording.lock().unwrap().is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1, "queued frames were flushed");
+        assert!(Settings::load(&path).preview_mirror, "settings were saved");
     }
 
     #[test]

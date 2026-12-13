@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn render_forces_opaque_alpha() {
         let mut src = test_frame(4, 2);
-        for px in src.data.chunks_exact_mut(4) {
+        for px in src.data.as_chunks_mut::<4>().0 {
             px[3] = 0;
         }
         let out = run(
@@ -369,10 +369,10 @@ mod tests {
             4,
             2,
         );
-        assert!(out.data.chunks_exact(4).all(|p| p[3] == 255));
+        assert!(out.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         let same = run(&src, o(), 4, 2);
         assert!(
-            same.data.chunks_exact(4).all(|p| p[3] == 255),
+            same.data.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
             "identity path too"
         );
     }

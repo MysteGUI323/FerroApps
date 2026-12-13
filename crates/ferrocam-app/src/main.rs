@@ -10,6 +10,7 @@ mod recorder;
 mod tray;
 mod ui;
 mod vcam_link;
+mod window;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -49,10 +50,12 @@ fn already_running() -> bool {
 /// A second launch brings the running FerroCam window forward instead.
 fn show_existing_window() {
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
     unsafe {
-        if let Ok(h) = FindWindowW(None, windows::core::w!("FerroCam")) {
+        if let Some(h) =
+            window::find_running().map(|h| windows::Win32::Foundation::HWND(h as *mut _))
+        {
             let _ = ShowWindow(h, SW_SHOW);
             let _ = ShowWindow(h, SW_RESTORE);
             let _ = SetForegroundWindow(h);
@@ -70,6 +73,14 @@ fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
 }
 
 fn main() {
+    // DLLs load from System32 and FerroCam's own folder only, never from the
+    // current directory (with /DEPENDENTLOADFLAG covering static imports).
+    unsafe {
+        use windows::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
+        };
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args) {
         mode @ (Mode::Install | Mode::Uninstall) => {
@@ -92,7 +103,7 @@ fn main() {
                 ..Default::default()
             };
             let path = settings_path();
-            let _ = eframe::run_native(
+            let started = eframe::run_native(
                 "FerroCam",
                 options,
                 Box::new(move |cc| {
@@ -103,6 +114,19 @@ fn main() {
                     )))
                 }),
             );
+            if let Err(e) = started {
+                // A GUI app has nowhere else to say this.
+                use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+                let text = format!("FerroCam couldn't open its window: {e}");
+                unsafe {
+                    MessageBoxW(
+                        None,
+                        &windows::core::HSTRING::from(text),
+                        windows::core::w!("FerroCam"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
         }
     }
 }
