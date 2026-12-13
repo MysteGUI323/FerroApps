@@ -109,44 +109,72 @@ impl Orientation {
 }
 
 /// Render `src` into `out` (any size) with the given orientation, crop to fill
-/// and nearest-neighbor sampling. Never leaves empty areas.
+/// and nearest-neighbor sampling. Never leaves empty areas. Output pixels are
+/// always opaque (webcam RGB32 leaves alpha undefined).
+///
+/// The mapping is separable: each output column and row contributes a fixed
+/// offset into the source, so two small tables turn the inner loop into a
+/// gather.
 pub fn render(src: &Frame, o: &Orientation, out: &mut Frame) {
     let o = o.sanitized();
-    let (w, h) = (src.width as f32, src.height as f32);
-    let (wo, ho) = (out.width as f32, out.height as f32);
     if src.width == 0 || src.height == 0 || out.width == 0 || out.height == 0 {
         return;
     }
+    let src_px = src.data.as_chunks::<4>().0;
+    let out_w = out.width as usize;
+    let out_h = out.height as usize;
+    let out_px = out.data.as_chunks_mut::<4>().0;
+    let opaque = |p: [u8; 4]| (u32::from_le_bytes(p) | 0xFF00_0000).to_le_bytes();
+
+    if o == Orientation::default() && src.width == out.width && src.height == out.height {
+        for (d, s) in out_px.iter_mut().zip(src_px) {
+            *d = opaque(*s);
+        }
+        return;
+    }
+
+    let (w, h) = (src.width as f32, src.height as f32);
+    let (wo, ho) = (out_w as f32, out_h as f32);
     let (wr, hr) = if o.rotation.swaps_axes() {
         (h, w)
     } else {
         (w, h)
     };
     let s = (wo / wr).max(ho / hr) * o.zoom;
-    let max_off_x = ((wr - wo / s) / 2.0).max(0.0);
-    let max_off_y = ((hr - ho / s) / 2.0).max(0.0);
-    let cx = wr / 2.0 + o.pan_x * max_off_x;
-    let cy = hr / 2.0 + o.pan_y * max_off_y;
+    let cx = wr / 2.0 + o.pan_x * ((wr - wo / s) / 2.0).max(0.0);
+    let cy = hr / 2.0 + o.pan_y * ((hr - ho / s) / 2.0).max(0.0);
     let (sw, sh) = (src.width as usize, src.height as usize);
-    let ow = out.width as usize;
 
-    for y in 0..out.height as usize {
-        let ry = cy + (y as f32 + 0.5 - ho / 2.0) / s;
-        for x in 0..ow {
-            let rx = cx + (x as f32 + 0.5 - wo / 2.0) / s;
-            let (fx, fy) = match o.rotation {
-                Rotation::R0 => (rx, ry),
-                Rotation::R90 => (ry, h - rx),
-                Rotation::R180 => (w - rx, h - ry),
-                Rotation::R270 => (w - ry, rx),
-            };
-            let sx = if o.flip_h { w - fx } else { fx };
-            let sy = if o.flip_v { h - fy } else { fy };
-            let ix = (sx.floor().max(0.0) as usize).min(sw - 1);
-            let iy = (sy.floor().max(0.0) as usize).min(sh - 1);
-            let si = (iy * sw + ix) * 4;
-            let di = (y * ow + x) * 4;
-            out.data[di..di + 4].copy_from_slice(&src.data[si..si + 4]);
+    // Source column / row for a coordinate in the unflipped source image.
+    // Float-to-int casts saturate, so negatives and NaN become 0.
+    let col = |fx: f32| ((if o.flip_h { w - fx } else { fx }) as usize).min(sw - 1);
+    let row = |fy: f32| ((if o.flip_v { h - fy } else { fy }) as usize).min(sh - 1);
+    let rx = |x: usize| cx + (x as f32 + 0.5 - wo / 2.0) / s;
+    let ry = |y: usize| cy + (y as f32 + 0.5 - ho / 2.0) / s;
+
+    // Source pixel index = by_x[x] + by_y[y].
+    let (by_x, by_y): (Vec<usize>, Vec<usize>) = match o.rotation {
+        Rotation::R0 => (
+            (0..out_w).map(|x| col(rx(x))).collect(),
+            (0..out_h).map(|y| row(ry(y)) * sw).collect(),
+        ),
+        Rotation::R180 => (
+            (0..out_w).map(|x| col(w - rx(x))).collect(),
+            (0..out_h).map(|y| row(h - ry(y)) * sw).collect(),
+        ),
+        Rotation::R90 => (
+            (0..out_w).map(|x| row(h - rx(x)) * sw).collect(),
+            (0..out_h).map(|y| col(ry(y))).collect(),
+        ),
+        Rotation::R270 => (
+            (0..out_w).map(|x| row(rx(x)) * sw).collect(),
+            (0..out_h).map(|y| col(w - ry(y))).collect(),
+        ),
+    };
+
+    for (out_row, &oy) in out_px.chunks_exact_mut(out_w).zip(&by_y) {
+        for (d, &ox) in out_row.iter_mut().zip(&by_x) {
+            *d = opaque(src_px[ox + oy]);
         }
     }
 }
@@ -324,5 +352,86 @@ mod tests {
         }
         .sanitized();
         assert_eq!((s.zoom, s.pan_y), (1.0, 0.0));
+    }
+
+    #[test]
+    fn render_forces_opaque_alpha() {
+        let mut src = test_frame(4, 2);
+        for px in src.data.chunks_exact_mut(4) {
+            px[3] = 0;
+        }
+        let out = run(
+            &src,
+            Orientation {
+                rotation: Rotation::R90,
+                ..o()
+            },
+            4,
+            2,
+        );
+        assert!(out.data.chunks_exact(4).all(|p| p[3] == 255));
+        let same = run(&src, o(), 4, 2);
+        assert!(
+            same.data.chunks_exact(4).all(|p| p[3] == 255),
+            "identity path too"
+        );
+    }
+
+    #[test]
+    fn rot90_with_flips_and_zoom_matches_reference() {
+        // Compare the fast path with a direct per-pixel reference on a bigger frame.
+        let src = test_frame(16, 12);
+        for rot in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270] {
+            for (fh, fv) in [(false, false), (true, false), (false, true), (true, true)] {
+                let ori = Orientation {
+                    flip_h: fh,
+                    flip_v: fv,
+                    rotation: rot,
+                    zoom: 1.7,
+                    pan_x: 0.3,
+                    pan_y: -0.6,
+                };
+                let out = run(&src, ori, 10, 6);
+                let want = reference(&src, &ori, 10, 6);
+                assert_eq!(out.data, want.data, "{rot:?} flip_h={fh} flip_v={fv}");
+            }
+        }
+    }
+
+    /// The original per-pixel algorithm, kept as the specification.
+    fn reference(src: &Frame, o: &Orientation, wo: u32, ho: u32) -> Frame {
+        let o = o.sanitized();
+        let (w, h) = (src.width as f32, src.height as f32);
+        let (wof, hof) = (wo as f32, ho as f32);
+        let (wr, hr) = if matches!(o.rotation, Rotation::R90 | Rotation::R270) {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        let s = (wof / wr).max(hof / hr) * o.zoom;
+        let cx = wr / 2.0 + o.pan_x * ((wr - wof / s) / 2.0).max(0.0);
+        let cy = hr / 2.0 + o.pan_y * ((hr - hof / s) / 2.0).max(0.0);
+        let mut out = Frame::new(wo, ho);
+        for y in 0..ho {
+            let ry = cy + (y as f32 + 0.5 - hof / 2.0) / s;
+            for x in 0..wo {
+                let rx = cx + (x as f32 + 0.5 - wof / 2.0) / s;
+                let (fx, fy) = match o.rotation {
+                    Rotation::R0 => (rx, ry),
+                    Rotation::R90 => (ry, h - rx),
+                    Rotation::R180 => (w - rx, h - ry),
+                    Rotation::R270 => (w - ry, rx),
+                };
+                let sx = if o.flip_h { w - fx } else { fx };
+                let sy = if o.flip_v { h - fy } else { fy };
+                let ix = (sx.floor().max(0.0) as usize).min(src.width as usize - 1);
+                let iy = (sy.floor().max(0.0) as usize).min(src.height as usize - 1);
+                let si = (iy * src.width as usize + ix) * 4;
+                let di = ((y * wo + x) * 4) as usize;
+                out.data[di..di + 4].copy_from_slice(&src.data[si..si + 4]);
+                out.data[di + 3] = 255;
+            }
+        }
+        out
     }
 }
