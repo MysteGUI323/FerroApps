@@ -39,9 +39,10 @@ pub fn set_start_with_windows(enabled: bool, value_name: &str) -> windows::core:
         )
         .ok()?;
         let result = if enabled {
-            let exe = std::env::current_exe().map_err(|e| {
+            let current = std::env::current_exe().map_err(|e| {
                 windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string())
             })?;
+            let exe = crate::install::launch_target(&crate::install::installed_exe(), &current);
             let cmd: Vec<u16> = format!("\"{}\" --tray", exe.display())
                 .encode_utf16()
                 .chain(Some(0))
@@ -115,6 +116,11 @@ pub fn show_window(hwnd: isize, ctx: &eframe::egui::Context) {
     ctx.request_repaint();
 }
 
+pub fn is_window_visible(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    unsafe { IsWindowVisible(HWND(hwnd as *mut _)) }.as_bool()
+}
+
 /// Hide the window if it is showing (Win32, see `show_window`).
 pub fn hide_window(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE};
@@ -152,8 +158,10 @@ pub fn create(
         (show.id().clone(), autostart.id().clone(), quit.id().clone());
     let autostart_on = AtomicBool::new(enabled);
     let menu_ctx = ctx.clone();
+    let click_shared = shared.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         if e.id == show_id {
+            shared.visible.store(true, Ordering::Relaxed);
             show_window(hwnd, &menu_ctx);
         } else if e.id == autostart_id {
             let on = !autostart_on.load(Ordering::Relaxed);
@@ -177,6 +185,7 @@ pub fn create(
             ..
         } = e
         {
+            click_shared.visible.store(true, Ordering::Relaxed);
             show_window(hwnd, &ctx);
         }
     }));

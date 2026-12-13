@@ -19,6 +19,8 @@ const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CameraStatus {
     Starting,
+    /// Nothing needs the webcam, so it is released (light off).
+    Paused,
     Running,
     /// No camera, unplugged, or held exclusively by another app.
     Unavailable(String),
@@ -32,6 +34,19 @@ pub enum Target {
     Auto(Option<String>),
     /// Exactly this camera (the user picked it).
     Exact(String),
+}
+
+/// Whether anything needs the webcam right now: the window is showing, a
+/// recording is running, or an app (Discord) is watching the FerroCam camera.
+pub type Demand = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// After demand ends, keep the webcam this long before releasing it.
+const GRACE: Duration = Duration::from_secs(5);
+const DEMAND_CHECK: Duration = Duration::from_millis(250);
+
+/// Run the webcam while it is wanted, and for `GRACE` after it last was.
+pub fn keep_running(wanted: bool, running: bool, last_wanted: Instant, now: Instant) -> bool {
+    wanted || (running && now.duration_since(last_wanted) < GRACE)
 }
 
 /// Receives each captured frame on the capture thread.
@@ -49,7 +64,7 @@ impl Capture {
     /// and on any failure (busy, unplugged, privacy switch, no camera) reports
     /// it in `status()` and retries every 2 seconds. Runs whether or not the
     /// window is visible.
-    pub fn start(target: Target, mut sink: FrameSink) -> Capture {
+    pub fn start(target: Target, mut sink: FrameSink, demand: Demand) -> Capture {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(CameraStatus::Starting));
         let current = Arc::new(Mutex::new(None));
@@ -60,7 +75,26 @@ impl Capture {
                 let _mf = MfSession::start();
                 let mut reader: Option<Reader> = None;
                 let mut retry_at = Instant::now();
+                let (mut last_wanted, mut next_check, mut run) =
+                    (Instant::now(), Instant::now(), false);
                 while !stop2.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if now >= next_check {
+                        next_check = now + DEMAND_CHECK;
+                        let wanted = demand();
+                        if wanted {
+                            last_wanted = now;
+                        }
+                        run = keep_running(wanted, reader.is_some(), last_wanted, now);
+                    }
+                    if !run {
+                        // Release the webcam (and its light) until something needs it.
+                        reader = None;
+                        set(&status2, CameraStatus::Paused);
+                        retry_at = now;
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
                     let Some(r) = reader.as_mut() else {
                         if Instant::now() < retry_at {
                             std::thread::sleep(Duration::from_millis(100));
@@ -361,10 +395,58 @@ impl Reader {
 mod tests {
     use super::*;
 
+    fn always() -> Demand {
+        Arc::new(|| true)
+    }
+
+    #[test]
+    fn no_demand_pauses_without_opening() {
+        let cap = Capture::start(
+            Target::Exact("not-a-real-device".into()),
+            Box::new(|_| {}),
+            Arc::new(|| false),
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cap.status() != CameraStatus::Paused && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            cap.status(),
+            CameraStatus::Paused,
+            "never tried to open the missing camera"
+        );
+    }
+
+    #[test]
+    fn keep_running_policy() {
+        let t0 = Instant::now();
+        // Wanted: always run.
+        assert!(keep_running(true, false, t0, t0));
+        // Not wanted and not running: stay off.
+        assert!(!keep_running(false, false, t0, t0 + Duration::from_secs(1)));
+        // Not wanted but running: keep going through the 5 s grace period, then stop.
+        assert!(keep_running(
+            false,
+            true,
+            t0,
+            t0 + Duration::from_millis(4_900)
+        ));
+        assert!(!keep_running(
+            false,
+            true,
+            t0,
+            t0 + Duration::from_millis(5_100)
+        ));
+    }
+
     #[test]
     fn missing_camera_reports_unavailable_and_keeps_trying() {
         // Opening never fails up front: the thread retries and reports status.
-        let cap = Capture::start(Target::Exact("not-a-real-device".into()), Box::new(|_| {}));
+        let cap = Capture::start(
+            Target::Exact("not-a-real-device".into()),
+            Box::new(|_| {}),
+            always(),
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         while !matches!(cap.status(), CameraStatus::Unavailable(_)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -379,7 +461,11 @@ mod tests {
 
     #[test]
     fn dropping_a_retrying_capture_returns_promptly() {
-        let cap = Capture::start(Target::Exact("not-a-real-device".into()), Box::new(|_| {}));
+        let cap = Capture::start(
+            Target::Exact("not-a-real-device".into()),
+            Box::new(|_| {}),
+            always(),
+        );
         std::thread::sleep(Duration::from_millis(200));
         let t = Instant::now();
         drop(cap);

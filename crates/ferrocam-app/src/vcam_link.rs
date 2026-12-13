@@ -20,6 +20,12 @@ pub struct VcamLink {
     retry_at: Instant,
 }
 
+impl Default for VcamLink {
+    fn default() -> Self {
+        VcamLink::new()
+    }
+}
+
 impl VcamLink {
     pub fn new() -> VcamLink {
         VcamLink {
@@ -28,13 +34,27 @@ impl VcamLink {
         }
     }
 
-    /// Publish a 1280x720 frame if the virtual camera is in use; otherwise
-    /// drop it and look for the section again at most once a second.
-    pub fn send(&mut self, f: &Frame) {
+    /// True if the FerroCam camera served a sample in the last 2 seconds
+    /// (an app such as Discord is watching it).
+    pub fn reader_active(&mut self) -> bool {
+        self.attach_if_due();
+        self.view.as_ref().is_some_and(|(_, view)| {
+            unsafe { FrameWriter::from_raw(view.Value as *mut u8, SHM_SIZE) }
+                .is_ok_and(|w| w.reader_active(now_100ns()))
+        })
+    }
+
+    fn attach_if_due(&mut self) {
         if self.view.is_none() && Instant::now() >= self.retry_at {
             self.retry_at = Instant::now() + RETRY;
             self.view = open();
         }
+    }
+
+    /// Publish a 1280x720 frame if the virtual camera is in use; otherwise
+    /// drop it and look for the section again at most once a second.
+    pub fn send(&mut self, f: &Frame) {
+        self.attach_if_due();
         if let Some((_, view)) = &self.view {
             if let Ok(mut w) = unsafe { FrameWriter::from_raw(view.Value as *mut u8, SHM_SIZE) } {
                 w.write(f, now_100ns());

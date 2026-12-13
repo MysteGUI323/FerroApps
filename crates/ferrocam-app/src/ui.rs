@@ -1,13 +1,14 @@
 //! The FerroCam window: live preview plus orientation controls.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use ferrocam_core::{CameraInfo, Frame, Orientation, Rotation, Settings};
 
-use crate::capture::{CameraStatus, Capture, FrameSink, Target, list_cameras};
+use crate::capture::{CameraStatus, Capture, Demand, FrameSink, Target, list_cameras};
 use crate::pipeline::{Outputs, process};
 use crate::recorder::{Recorder, videos_dir};
 use crate::vcam_link::VcamLink;
@@ -37,11 +38,22 @@ pub struct Shared {
     pub recording: Mutex<Option<Recording>>,
     /// Set by the capture thread when it had to stop a recording.
     pub record_note: Mutex<Option<String>>,
+    /// Whether the window is showing (not hidden in the tray).
+    pub visible: AtomicBool,
+    /// The link to the FerroCam virtual camera.
+    pub vcam: Mutex<VcamLink>,
 }
 
 impl Shared {
     pub fn settings(&self) -> Settings {
         self.settings.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Something needs the webcam: the window, a recording, or a viewer.
+    pub fn camera_wanted(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
+            || self.recording.lock().is_ok_and(|r| r.is_some())
+            || self.vcam.lock().is_ok_and(|mut v| v.reader_active())
     }
 
     /// Feed the recording, if any; stop it cleanly if the picture size changed.
@@ -84,11 +96,12 @@ impl Shared {
 /// virtual camera, publish for the window. Keeps working while minimized.
 fn frame_sink(shared: Arc<Shared>) -> FrameSink {
     let mut outputs = Outputs::new();
-    let mut link = VcamLink::new();
     let mut seq = 0u64;
     Box::new(move |frame: Frame| {
         process(&frame, &shared.settings(), &mut outputs);
-        link.send(&outputs.vcam);
+        if let Ok(mut link) = shared.vcam.lock() {
+            link.send(&outputs.vcam);
+        }
         shared.record(&outputs.full);
         seq += 1;
         let latest = Latest {
@@ -119,6 +132,7 @@ pub struct FerroCamApp {
     /// Until when a window started with --tray keeps being re-hidden.
     hide_until: Option<Instant>,
     hwnd: Option<isize>,
+    demand: Demand,
 }
 
 impl FerroCamApp {
@@ -134,14 +148,21 @@ impl FerroCamApp {
             ctx: OnceLock::new(),
             recording: Mutex::new(None),
             record_note: Mutex::new(None),
+            visible: AtomicBool::new(!start_hidden),
+            vcam: Mutex::new(VcamLink::new()),
         });
         let _ = shared.ctx.set(cc.egui_ctx.clone());
         // Open the camera now, on its own thread: this must not depend on
         // ui(), which does not run while the window is hidden (--tray start).
         let saved = shared.settings().camera_id;
+        let demand: Demand = {
+            let s = shared.clone();
+            Arc::new(move || s.camera_wanted())
+        };
         let capture = Some(Capture::start(
             Target::Auto(saved),
             frame_sink(shared.clone()),
+            demand.clone(),
         ));
         let hwnd = window_handle(cc);
         let tray = hwnd.and_then(|h| {
@@ -166,6 +187,7 @@ impl FerroCamApp {
             hide_until: (start_hidden && tray.is_some())
                 .then(|| Instant::now() + Duration::from_secs(2)),
             hwnd,
+            demand,
             _tray: tray,
         }
     }
@@ -187,6 +209,7 @@ impl FerroCamApp {
         self.capture = Some(Capture::start(
             Target::Exact(id),
             frame_sink(self.shared.clone()),
+            self.demand.clone(),
         ));
     }
 
@@ -383,6 +406,7 @@ impl FerroCamApp {
 
         let message = match self.capture.as_ref().map(Capture::status) {
             Some(CameraStatus::Unavailable(e)) => Some(e),
+            Some(CameraStatus::Paused) => Some("Camera paused (nothing is using it).".to_string()),
             _ => None,
         };
         ui.centered_and_justified(|ui| {
@@ -419,6 +443,7 @@ impl eframe::App for FerroCamApp {
         if let (Some(until), Some(hwnd)) = (self.hide_until, self.hwnd) {
             if Instant::now() < until {
                 crate::tray::hide_window(hwnd);
+                self.shared.visible.store(false, Ordering::Relaxed);
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             } else {
                 self.hide_until = None;
@@ -430,6 +455,12 @@ impl eframe::App for FerroCamApp {
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.shared.visible.store(false, Ordering::Relaxed);
+        } else if self.hide_until.is_none() {
+            // ui() runs while the window shows (also after a second launch
+            // brought it forward from another process).
+            let shown = self.hwnd.is_none_or(crate::tray::is_window_visible);
+            self.shared.visible.store(shown, Ordering::Relaxed);
         }
         self.sync_camera();
         egui::Panel::left("controls")

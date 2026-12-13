@@ -40,6 +40,28 @@ pub fn installed_dll() -> PathBuf {
     install_dir().join("ferrocam_vcam.dll")
 }
 
+pub fn installed_exe() -> PathBuf {
+    install_dir().join("FerroCam.exe")
+}
+
+/// The all-users Start menu shortcut.
+pub fn start_menu_shortcut() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join(r"Microsoft\Windows\Start Menu\Programs\FerroCam.lnk")
+}
+
+/// What "Start with Windows" should launch: the installed copy once it
+/// exists, else the exe that is running now.
+pub fn launch_target(installed: &Path, current: &Path) -> PathBuf {
+    if installed.exists() {
+        installed.to_path_buf()
+    } else {
+        current.to_path_buf()
+    }
+}
+
 fn log_path() -> PathBuf {
     std::env::temp_dir().join("FerroCam-install.log")
 }
@@ -131,13 +153,30 @@ fn install() -> Result<String, String> {
         .map_err(|e| format!("create {}: {e}", install_dir().display()))?;
     let dst = installed_dll();
     replace_file(&src, &dst)?;
+    // The app itself, so the Start menu and Start with Windows have a stable path.
+    let exe_dst = installed_exe();
+    if !same_path(&exe, &exe_dst) {
+        replace_file(&exe, &exe_dst)?;
+    }
     call_export(&dst, b"DllRegisterServer\0")?;
     with_virtual_camera(|cam| unsafe { cam.Start(None) })
         .map_err(|e| format!("create virtual camera: {e}"))?;
-    Ok(format!(
-        "FerroCam installed: {} registered and the FerroCam camera created.",
-        dst.display()
-    ))
+    let mut notes = Vec::new();
+    if let Err(e) = create_shortcut(&start_menu_shortcut(), &exe_dst) {
+        notes.push(format!("Start menu shortcut not created: {e}"));
+    }
+    // An existing Start with Windows entry now points at the installed copy.
+    if crate::tray::is_start_with_windows(crate::tray::RUN_VALUE) {
+        let _ = crate::tray::set_start_with_windows(true, crate::tray::RUN_VALUE);
+    }
+    let mut msg = format!(
+        "FerroCam installed to {}: camera registered, Start menu shortcut added.",
+        install_dir().display()
+    );
+    for n in notes {
+        msg.push_str(&format!(" ({n})"));
+    }
+    Ok(msg)
 }
 
 fn uninstall() -> Result<String, String> {
@@ -151,6 +190,8 @@ fn uninstall() -> Result<String, String> {
             notes.push(e);
         }
     }
+    let _ = fs::remove_file(start_menu_shortcut());
+    let _ = crate::tray::set_start_with_windows(false, crate::tray::RUN_VALUE);
     let dir = install_dir();
     if dir.exists() && fs::remove_dir_all(&dir).is_err() {
         delete_on_reboot(&dir);
@@ -176,12 +217,51 @@ fn replace_file(src: &Path, dst: &Path) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let aside = dst.with_extension(format!("dll.old{stamp}"));
+    let ext = dst.extension().and_then(|e| e.to_str()).unwrap_or("bin");
+    let aside = dst.with_extension(format!("{ext}.old{stamp}"));
     fs::rename(dst, &aside).map_err(|e| format!("replace {}: {e}", dst.display()))?;
     delete_on_reboot(&aside);
     fs::copy(src, dst)
         .map(|_| ())
         .map_err(|e| format!("copy to {}: {e}", dst.display()))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Create a .lnk at `lnk` pointing to `target` (shell COM objects want STA, so
+/// this runs on its own thread).
+fn create_shortcut(lnk: &Path, target: &Path) -> Result<(), String> {
+    let (lnk, target) = (lnk.to_path_buf(), target.to_path_buf());
+    std::thread::spawn(move || -> windows::core::Result<()> {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, IPersistFile,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::core::Interface;
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let result = (|| {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                link.SetPath(&HSTRING::from(target.as_os_str()))?;
+                if let Some(dir) = target.parent() {
+                    link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
+                }
+                link.SetDescription(w!("FerroCam camera"))?;
+                link.cast::<IPersistFile>()?
+                    .Save(&HSTRING::from(lnk.as_os_str()), true)
+            })();
+            CoUninitialize();
+            result
+        }
+    })
+    .join()
+    .map_err(|_| "shortcut thread panicked".to_string())?
+    .map_err(|e| e.message())
 }
 
 fn delete_on_reboot(path: &Path) {
@@ -260,6 +340,30 @@ mod tests {
                 .contains("program files"),
             "{dir:?}"
         );
+    }
+
+    #[test]
+    fn exe_lives_in_install_dir() {
+        assert_eq!(installed_exe(), install_dir().join("FerroCam.exe"));
+    }
+
+    #[test]
+    fn shortcut_is_in_the_all_users_start_menu() {
+        let p = start_menu_shortcut().to_string_lossy().to_lowercase();
+        assert!(
+            p.ends_with("\\microsoft\\windows\\start menu\\programs\\ferrocam.lnk"),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn autostart_prefers_installed_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installed = tmp.path().join("FerroCam.exe");
+        let dev = tmp.path().join("dev.exe");
+        assert_eq!(launch_target(&installed, &dev), dev, "not installed yet");
+        std::fs::write(&installed, b"x").unwrap();
+        assert_eq!(launch_target(&installed, &dev), installed);
     }
 
     #[test]
