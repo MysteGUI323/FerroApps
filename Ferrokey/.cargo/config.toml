@@ -1,0 +1,4 @@
+# Link the C runtime statically so the ferrokey programs run on any Windows PC
+# without the VC++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
