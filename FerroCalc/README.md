@@ -47,12 +47,14 @@ Hover over a key to see its shortcut.
 
 ## Build
 
-A prebuilt Windows build is in `dist/FerroCalc.exe` (ignored by git).
-
+Download `FerroCalc.exe` from the [Releases page](../../../releases) of the FerroApps repo, or build it:
 
 ```
-cargo run --release
+cargo build --release
 ```
+
+The program is `target\release\ferrocalc.exe`. It runs on any Windows PC without extra installs
+(`.cargo/config.toml` links the C runtime into the exe).
 
 Run the tests with `cargo test`.
 
