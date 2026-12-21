@@ -78,29 +78,18 @@ pub fn is_start_with_windows(value_name: &str) -> bool {
     .is_ok()
 }
 
-/// A 32x32 RGBA icon: a rust-orange camera lens.
+/// The app icon at 32x32, as RGBA.
 pub fn icon_rgba() -> (Vec<u8>, u32) {
-    const N: u32 = 32;
-    let mut px = vec![0u8; (N * N * 4) as usize];
-    let c = (N as f32 - 1.0) / 2.0;
-    for y in 0..N {
-        for x in 0..N {
-            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
-            let cover = |r: f32| (r - d + 0.5).clamp(0.0, 1.0);
-            let (outer, inner, glint) = (cover(15.0), cover(8.5), {
-                let gd = ((x as f32 - (c - 3.0)).powi(2) + (y as f32 - (c - 3.0)).powi(2)).sqrt();
-                (2.5 - gd + 0.5).clamp(0.0, 1.0)
-            });
-            let mix =
-                |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
-            let mut rgb = mix([183.0, 65.0, 14.0], [32.0, 32.0, 32.0], inner);
-            rgb = mix(rgb, [235.0, 235.0, 235.0], glint * inner);
-            let i = ((y * N + x) * 4) as usize;
-            px[i..i + 3].copy_from_slice(&rgb.map(|v| v.round() as u8));
-            px[i + 3] = (outer * 255.0).round() as u8;
-        }
-    }
-    (px, N)
+    decode_icon(include_bytes!("../../../assets/tray.png"))
+}
+
+/// A built-in square PNG as RGBA and its side length.
+pub fn decode_icon(png: &[u8]) -> (Vec<u8>, u32) {
+    let img = image::load_from_memory(png)
+        .expect("the built-in icon is a valid PNG")
+        .into_rgba8();
+    let size = img.width();
+    (img.into_raw(), size)
 }
 
 /// Bring a hidden or minimized window back. Uses Win32 directly because a
@@ -221,7 +210,10 @@ mod tests {
 
     #[test]
     fn icon_is_square_rgba() {
-        let (rgba, size) = icon_rgba();
-        assert_eq!(rgba.len(), (size * size * 4) as usize);
+        let window = decode_icon(include_bytes!("../../../assets/icon.png"));
+        for ((rgba, size), expected) in [(icon_rgba(), 32), (window, 256)] {
+            assert_eq!(size, expected);
+            assert_eq!(rgba.len(), (size * size * 4) as usize);
+        }
     }
 }

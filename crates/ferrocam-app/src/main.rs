@@ -64,7 +64,7 @@ fn show_existing_window() {
 }
 
 fn app_icon() -> std::sync::Arc<eframe::egui::IconData> {
-    let (rgba, size) = tray::icon_rgba();
+    let (rgba, size) = tray::decode_icon(include_bytes!("../../../assets/icon.png"));
     std::sync::Arc::new(eframe::egui::IconData {
         rgba,
         width: size,
