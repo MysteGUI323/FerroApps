@@ -16,7 +16,8 @@ Open the **[Releases](../../releases)** page and download what you need:
 
 - `FerroCalc.exe`, `FerroCam.exe`, `Ferronote.exe`: run them directly, no installer.
 - `ferrokey-gui.exe` (desktop app), `ferrokey.exe` (command line), `ferrokey-host.exe` (browser bridge):
-  keep them in one folder. See [Ferrokey/README.md](Ferrokey/README.md) for setting up the browser extension.
+  keep them in one folder. `ferrokey-extension.zip` is the browser extension: unzip it and load the
+  `extension` folder as described in [Ferrokey/README.md](Ferrokey/README.md).
 - `ferrokey-android.apk`: the Ferrokey phone app. Open it on the phone and allow installing from this source.
 
 Your Ferrokey vault is never in this repository. It stays in `%APPDATA%\ferrokey` on each PC.
