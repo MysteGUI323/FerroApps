@@ -14,7 +14,8 @@ Small Windows apps written in Rust, all with the same orange icon style.
 
 Open the **[Releases](../../releases)** page and download what you need:
 
-- `FerroCalc.exe`, `FerroCam.exe`, `Ferronote.exe`: run them directly, no installer.
+- `FerroCalc.exe`, `Ferronote.exe`: run them directly, no installer.
+- `FerroCam.zip`: unzip, then see [FerroCam/README.md](FerroCam/README.md) to install the FerroCam camera (Windows 11).
 - `ferrokey-gui.exe` (desktop app), `ferrokey.exe` (command line), `ferrokey-host.exe` (browser bridge):
   keep them in one folder. `ferrokey-extension.zip` is the browser extension: unzip it and load the
   `extension` folder as described in [Ferrokey/README.md](Ferrokey/README.md).
