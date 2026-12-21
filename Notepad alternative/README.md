@@ -4,7 +4,7 @@ A lightweight Notepad alternative written in Rust (eframe/egui), with a few code
 
 ## Run it
 
-Double-click `Ferronote.exe`, or open a file with it: `Ferronote.exe notes.txt` (this also works with "Open with" in Explorer, and you can drag a file onto the window).
+Download `Ferronote.exe` from the [Releases page](../../../releases) of the FerroApps repo. Double-click it, or open a file with it: `Ferronote.exe notes.txt` (this also works with "Open with" in Explorer, and you can drag a file onto the window).
 
 ## Build it yourself
 
@@ -12,7 +12,11 @@ Double-click `Ferronote.exe`, or open a file with it: `Ferronote.exe notes.txt` 
 cargo build --release
 ```
 
-The exe ends up in `target\release\ferronote.exe`. Run the tests with `cargo test`.
+The exe ends up in `target\release\ferronote.exe` and runs on any Windows PC without extra installs
+(`.cargo/config.toml` links the C runtime in). Run the tests with `cargo test`.
+
+`restore-new-text-document.reg` puts "New > Text Document" back in Explorer's right-click menu if it
+ever goes missing: double-click it and accept the prompt.
 
 ## Features
 
