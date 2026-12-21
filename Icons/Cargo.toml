@@ -1,0 +1,10 @@
+[package]
+name = "ferro-icons"
+description = "Exports the Ferro app icons from svg/ into each app's folder"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+resvg = { version = "0.51", default-features = false }

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#E87828"/>
+  <!-- webcam: the key's ring again, with a lens inside, on a stand -->
+  <path fill="#fff" fill-rule="evenodd" d="M64 18a36 36 0 1 0 0 72a36 36 0 1 0 0-72zM64 31a23 23 0 1 1 0 46a23 23 0 1 1 0-46z"/>
+  <circle cx="64" cy="54" r="12" fill="#fff"/>
+  <path fill="#fff" d="M58 88H70V98H87a5 5 0 0 1 5 5V110H36V103a5 5 0 0 1 5-5H58z"/>
+</svg>

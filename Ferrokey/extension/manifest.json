@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "name": "ferrokey",
+  "version": "0.1.0",
+  "description": "Fill and save logins with the ferrokey desktop app.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA41vo3bvvSuEW5TKhMznXaq7eNyvNFjF46ZZqDP4fRlvEOJw7giG0YylEGvHrmW841IFbfA8bedZ0n2BoZZNwPJ08w0iPBJSQ8qWVCmNr3AKektuFMin/a+qim1vyqyf5H23wonmC7wgoK9dTUB6FW5eoBOB3MNivWpzyHQwJIW+LH2oCUvKWYl+zQIuDCGuRUW33j2qcQrQeZfCSOrOkE9QxwOA/QNqrUkzjRtPxLUMGComZyZWCFN0yQbdfP7M/K3mHUQslguVGsENx8oaiVPCXncZL2DemXSJ1CxQt2gQgnyPwbnV3b2w9vSIcKFbDpaTOlCmUlLIZkYd1G3hE2wIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "activeTab",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "shared.js",
+        "content.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "ferrokey",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "fill-login": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+L"
+      },
+      "description": "Fill the login for this site"
+    }
+  }
+}

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#E87828"/>
+  <!-- page with a cut corner, the fold split off, three lines of text -->
+  <path fill="#fff" fill-rule="evenodd" d="M36 20H68V44a4 4 0 0 0 4 4H96V104a4 4 0 0 1-4 4H36a4 4 0 0 1-4-4V24a4 4 0 0 1 4-4z
+    M44 56H84V64H44zM44 72H84V80H44zM44 88H68V96H44z"/>
+  <path fill="#fff" d="M74 20L96 42H76a2 2 0 0 1-2-2z"/>
+</svg>

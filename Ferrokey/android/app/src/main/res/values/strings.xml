@@ -1,0 +1,95 @@
+<resources>
+    <string name="app_name">Ferrokey</string>
+
+    <string name="welcome">Plug your phone into your PC and unlock ferrokey there. Your logins show up here by themselves.\n\nUSB debugging has to be on, and allowed for that PC.\n\nNo cable? Pick a vault.fkv from a synced folder instead. The phone can only read that one.</string>
+    <string name="pick_vault">Pick vault.fkv</string>
+    <string name="pick_again">Pick a different vault file</string>
+
+    <string name="master_password">Master password</string>
+    <string name="unlock_hint">The same master password as on your PC.</string>
+    <string name="unlock">Unlock</string>
+    <string name="unlocking">Unlocking…</string>
+    <string name="use_fingerprint">Use fingerprint</string>
+    <string name="use_password">Use password</string>
+    <string name="lock">Lock</string>
+    <string name="settings">Settings</string>
+    <string name="search">Search</string>
+    <string name="vault_empty">This vault has no logins yet.</string>
+    <string name="no_results">Nothing matches.</string>
+
+    <string name="err_no_vault">There\'s no vault here yet. Plug your phone into your PC and unlock ferrokey there.</string>
+    <string name="err_cant_read">Can\'t open the vault file. It may have moved, or the sync app stopped sharing it. Pick it again.</string>
+    <string name="err_wrong_password">Wrong master password.</string>
+    <string name="err_password_changed">The master password changed on your PC. Type the new one; you can turn fingerprint unlock on again after.</string>
+    <string name="err_memory">Not enough free memory to unlock. Close some apps and try again.</string>
+
+    <string name="bio_offer_title">Unlock with your fingerprint?</string>
+    <string name="bio_offer_text">Next time, unlock with a fingerprint instead of typing the master password. If your fingerprints change, you\'ll need the password once.</string>
+    <string name="turn_on">Turn on</string>
+    <string name="not_now">Not now</string>
+    <string name="bio_enable_title">Turn on fingerprint unlock</string>
+    <string name="bio_unlock_title">Unlock ferrokey</string>
+    <string name="bio_changed">Your fingerprints changed, so type the master password.</string>
+    <string name="bio_none">No fingerprint is set up on this phone. Add one in Android\'s settings first.</string>
+    <string name="bio_turn_on">Turn on fingerprint unlock</string>
+    <string name="bio_turn_off">Turn off fingerprint unlock</string>
+
+    <plurals name="lock_after">
+        <item quantity="one">Lock after %d idle minute</item>
+        <item quantity="other">Lock after %d idle minutes</item>
+    </plurals>
+    <string name="lock_after_title">Lock after</string>
+    <plurals name="minutes">
+        <item quantity="one">%d minute</item>
+        <item quantity="other">%d minutes</item>
+    </plurals>
+    <string name="change_vault">Pick a different vault file</string>
+    <string name="forget_links">Forget remembered apps</string>
+    <string name="autofill_settings">Autofill service…</string>
+    <string name="autofill_off">Turn on ferrokey autofill so your logins show up in apps, browsers and in MysteGUI Keyboard\'s chips.</string>
+    <string name="turn_on_autofill">Turn on autofill</string>
+
+    <string name="username">Username</string>
+    <string name="email">Email</string>
+    <string name="password">Password</string>
+    <string name="totp">2FA code</string>
+    <string name="totp_short">2FA code</string>
+    <string name="seconds_left">%d s left</string>
+    <string name="websites">Websites</string>
+    <string name="notes">Notes</string>
+    <string name="copy">Copy</string>
+    <string name="show">Show</string>
+    <string name="hide">Hide</string>
+    <string name="copied">Copied %s</string>
+    <string name="read_only_note">This vault file was picked by hand, so the phone only reads it. Change the login on your PC.</string>
+
+    <string name="new_login">New login</string>
+    <string name="edit_login">Edit login</string>
+    <string name="edit">Edit</string>
+    <string name="save">Save</string>
+    <string name="delete">Delete</string>
+    <string name="generate">New password</string>
+    <string name="title">Title</string>
+    <string name="group">Group</string>
+    <string name="totp_setup">2FA secret or otpauth:// link</string>
+    <string name="websites_one_per_line">Websites, one per line</string>
+    <string name="syncs_note">Your PC gets this change the next time the phone is plugged in.</string>
+    <string name="delete_question">Delete "%s"? It also goes away on your PC at the next sync.</string>
+    <string name="discard_question">Leave without saving?</string>
+    <string name="discard">Don\'t save</string>
+    <string name="keep_editing">Keep editing</string>
+    <string name="use_synced">Use the vault synced from your PC</string>
+    <string name="err_title">Give it a title</string>
+    <string name="err_totp">That isn\'t a valid 2FA secret</string>
+    <string name="err_locked">Ferrokey locked itself. Unlock it and try again.</string>
+    <string name="err_cant_write">the vault file couldn\'t be written</string>
+    <string name="err_save">Not saved: %s</string>
+
+    <string name="af_unlock">Unlock ferrokey</string>
+    <string name="af_pick">Pick a login…</string>
+    <string name="pick_for">Login for %s</string>
+    <string name="remember_for">Remember for %s</string>
+    <string name="other_site_title">Different website</string>
+    <string name="other_site_text">"%1$s" isn\'t saved for %2$s. Only fill it if you\'re sure this is the right site.</string>
+    <string name="fill_anyway">Fill anyway</string>
+</resources>

@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon32.png" alt="" width="18" height="18">
+    <span class="name">ferrokey</span>
+    <span id="state" class="pill"></span>
+    <button id="lock" class="icon" title="Lock ferrokey" hidden>Lock</button>
+  </header>
+
+  <!-- not connected -->
+  <section id="v-noapp" hidden>
+    <p class="big">Can't reach the ferrokey app.</p>
+    <p class="muted">Start <b>ferrokey-gui.exe</b> once so it can register itself with your browser, then click Retry.</p>
+    <p class="muted small" id="noapp-detail"></p>
+    <button id="retry" class="primary">Retry</button>
+  </section>
+
+  <!-- not paired -->
+  <section id="v-pair" hidden>
+    <p class="big">Connect this browser to ferrokey</p>
+    <p class="muted">ferrokey will ask you to allow it. Check that it shows the same code.</p>
+    <div id="code" class="code" hidden></div>
+    <button id="pair" class="primary">Connect</button>
+    <p id="pair-msg" class="muted small"></p>
+  </section>
+
+  <!-- locked -->
+  <section id="v-locked" hidden>
+    <p class="big">ferrokey is locked</p>
+    <button id="unlock" class="primary">Unlock</button>
+    <p id="unlock-msg" class="muted small"></p>
+  </section>
+
+  <!-- unlocked -->
+  <section id="v-main" hidden>
+    <input id="q" type="search" placeholder="Search your logins…" autocomplete="off" spellcheck="false">
+    <div id="site-label" class="label"></div>
+    <div id="list"></div>
+    <details id="gen">
+      <summary>Password generator</summary>
+      <div class="gen-row">
+        <code id="gen-out"></code>
+        <button id="gen-copy" class="small-btn">Copy</button>
+        <button id="gen-new" class="small-btn" title="New password">↻</button>
+      </div>
+      <div class="gen-row">
+        <label>Length <input id="gen-len" type="range" min="12" max="64" value="20"> <span id="gen-len-v">20</span></label>
+        <label><input id="gen-sym" type="checkbox" checked> Symbols</label>
+      </div>
+    </details>
+  </section>
+
+  <footer id="toast" hidden></footer>
+  <script src="shared.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

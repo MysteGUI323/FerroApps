@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#E87828"/>
+  <!-- key: ring, shaft, two teeth -->
+  <path fill="#fff" fill-rule="evenodd" d="M46 39a25 25 0 1 0 0 50a25 25 0 1 0 0-50zM46 52a12 12 0 1 1 0 24a12 12 0 1 1 0-24z"/>
+  <path fill="#fff" d="M62 58H106a1 1 0 0 1 1 1V80H97.500V70H94.500V84H84V70H62z"/>
+</svg>

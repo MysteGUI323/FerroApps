@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Ferro icon's white key (Icons/svg/ferrokey.svg), scaled into the launcher's 72dp visible area. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.5625" android:scaleY="0.5625" android:translateX="18" android:translateY="18">
+        <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+            android:pathData="M46,39a25,25 0 1,0 0,50a25,25 0 1,0 0,-50zM46,52a12,12 0 1,1 0,24a12,12 0 1,1 0,-24z" />
+        <path android:fillColor="#FFFFFF"
+            android:pathData="M62,58H106a1,1 0 0 1 1,1V80H97.5V70H94.5V84H84V70H62z" />
+    </group>
+</vector>

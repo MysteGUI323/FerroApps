@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#E87828"/>
+  <!-- calculator: screen, 2x2 keys and a tall equals key -->
+  <path fill="#fff" fill-rule="evenodd" d="M36 20H92a8 8 0 0 1 8 8V100a8 8 0 0 1-8 8H36a8 8 0 0 1-8-8V28a8 8 0 0 1 8-8z
+    M40 32V52H88V32zM40 64V76H52V64zM58 64V76H70V64zM40 84V96H52V84zM58 84V96H70V84zM76 64V96H88V64z"/>
+</svg>

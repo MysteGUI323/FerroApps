@@ -1,0 +1,13 @@
+# Build output (each app also has its own .gitignore)
+target/
+dist/
+
+# Built programs are published on the Releases page, not in the source
+*.exe
+*.lnk
+*.apk
+Ferrokey/bin/
+
+# FerroCam scratch work
+FerroCam/spike/
+FerroCam/.superpowers/
