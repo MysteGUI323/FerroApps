@@ -17,6 +17,13 @@ pub fn host_exe() -> Option<PathBuf> {
     Some(exe.with_file_name(if cfg!(windows) { "ferrokey-host.exe" } else { "ferrokey-host" }))
 }
 
+/// Do both paths lead to the same program file? Windows reports a running program's real
+/// path, so folder links (junctions) are followed first. False if either file is missing.
+#[cfg(windows)]
+fn same_program(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 fn manifest_json(host_path: &str) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "name": HOST_NAME,
@@ -62,10 +69,10 @@ mod imp {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
         let file = std::fs::OpenOptions::new().read(true).write(true).open(pipe_name())?;
-        let expected = std::env::current_exe()?.with_file_name("ferrokey-gui.exe").to_string_lossy().to_lowercase();
+        let expected = std::env::current_exe()?.with_file_name("ferrokey-gui.exe");
         let mut pid = 0u32;
         let ok = unsafe { GetNamedPipeServerProcessId(HANDLE(file.as_raw_handle()), &mut pid) }.is_ok()
-            && crate::window::process_exe_path(pid).is_some_and(|p| p.to_lowercase() == expected);
+            && crate::window::process_exe_path(pid).is_some_and(|p| same_program(p.as_ref(), &expected));
         if !ok {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the pipe is not served by ferrokey"));
         }
@@ -75,7 +82,7 @@ mod imp {
     /// Accept connections on a background thread. Fails if another program already
     /// owns the pipe name (so nothing can impersonate ferrokey).
     pub fn listen<F: Fn(Conn) + Send + 'static>(on_conn: F) -> io::Result<()> {
-        let expected = host_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let expected = host_exe().unwrap_or_default();
         let name = HSTRING::from(pipe_name());
 
         // Owner (you) and SYSTEM only; no inherited or default access.
@@ -146,7 +153,7 @@ mod imp {
                 // Only our own ferrokey-host.exe may talk to us.
                 let mut pid = 0u32;
                 let ok = unsafe { GetNamedPipeClientProcessId(h, &mut pid) }.is_ok()
-                    && crate::window::process_exe_path(pid).is_some_and(|p| p.to_lowercase() == expected);
+                    && crate::window::process_exe_path(pid).is_some_and(|p| same_program(p.as_ref(), &expected));
                 if !ok {
                     unsafe {
                         let _ = DisconnectNamedPipe(h);
@@ -260,3 +267,30 @@ mod imp {
 }
 
 pub use imp::*;
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Windows reports a running program's real path, even when it was started through a folder link.
+    #[test]
+    fn same_program_through_a_folder_link() {
+        let dir = std::env::temp_dir().join(format!("fk-test-{}", uuid::Uuid::new_v4()));
+        let (real, other, link) = (dir.join("real"), dir.join("other"), dir.join("link"));
+        for d in [&real, &other] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("app.exe"), "same bytes").unwrap();
+        }
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+        assert!(made.status.success());
+
+        assert!(same_program(&real.join("app.exe"), &link.join("app.exe")));
+        assert!(same_program(&real.join("APP.EXE"), &real.join("app.exe")));
+        // A copy somewhere else is not our program, and neither is a missing file.
+        assert!(!same_program(&other.join("app.exe"), &link.join("app.exe")));
+        assert!(!same_program(&real.join("gone.exe"), &real.join("gone.exe")));
+
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
