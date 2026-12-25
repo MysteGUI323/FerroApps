@@ -197,6 +197,11 @@ $("unlock").addEventListener("click", async () => {
   }
 });
 
+// ---------------------------------------------------------------- saving new accounts
+
+chrome.storage.local.get("autosave").then((s) => ($("autosave").checked = s.autosave !== false));
+$("autosave").addEventListener("change", () => chrome.storage.local.set({ autosave: $("autosave").checked }));
+
 // ---------------------------------------------------------------- generator
 
 function regen() {

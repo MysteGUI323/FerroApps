@@ -68,8 +68,13 @@ the ferrokey app. Nothing is stored in the browser: it asks the app each time.
 - Click into a login field: a small ferrokey menu lists the logins for that site. Click one,
   or use the arrow keys and Enter, to fill. A 2FA code is filled too if the page has a code box.
 - On sign-up forms the menu offers **Use a strong password** (fills both boxes).
-- After you sign in or sign up with a new or changed password, ferrokey asks
+- **New accounts are saved for you** once the sign-up looks successful, with a note that has
+  **Undo**. If ferrokey can't tell whether it worked, it asks instead. Turn this off with
+  **Save new accounts automatically** in the toolbar popup.
+- After you sign in with a login ferrokey doesn't know, or change a password, it asks
   **Save / Update**. Saves happen in the app, even if its window is open.
+- Signed up while ferrokey was locked? Click **Unlock** in the note and it's saved after you unlock.
+  Until then it's kept in the browser's memory only, for at most 10 minutes.
 - Toolbar popup: search everything, fill, copy username/password/2FA code (copied secrets
   are wiped from the clipboard after 20 seconds), password generator, Lock.
 - `Ctrl+Shift+L` fills the login for the current site when there's exactly one.
@@ -87,6 +92,8 @@ the ferrokey app. Nothing is stored in the browser: it asks the app each time.
   Look-alike domains don't match, a login saved for `https://` never fills on plain `http://`,
   and on shared hosting (`*.github.io`, `*.vercel.app`, `*.web.app`, ...) each subdomain is its
   own site. Filling another site's login needs you to pick it in the popup and confirm.
+- Automatic saves only add logins, never change one. **Undo** can only remove a login the browser
+  added in the last 10 minutes and that you haven't edited since.
 - The helper only talks to the real `ferrokey-gui.exe` next to it, so a program pretending to
   be ferrokey gets nothing. Embedded frames re-check their site before filling, and the fill
   menu ignores clicks if a page tries to hide or cover it.
@@ -239,7 +246,9 @@ A `.bak` of the previous save sits next to it. Back the vault file up somewhere 
 | `bin/ferrokey-gui/phone.rs` | notices the phone being plugged in |
 | `extension/` | the browser extension (Manifest V3) |
 
-`cargo test` runs the tests for crypto, import, matching, sequences and TOTP.
+`cargo test` runs the tests for crypto, import, matching, sequences, TOTP and browser saves.
+`node tests/extension/run.mjs` tests saving in the extension: it runs the real scripts in a headless
+Chromium browser (Helium, Chrome or Edge) with a throwaway profile and a stand-in for the app.
 
 ## Ideas for next steps
 

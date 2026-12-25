@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use ferrokey::adb::Device;
@@ -42,6 +43,9 @@ pub enum Event {
 
 /// How often to look for edits made on the phone while it stays plugged in.
 const PHONE_CHECK: Duration = Duration::from_secs(20);
+
+/// How long a login added from the browser can be undone there.
+const UNDO_FOR: Duration = Duration::from_secs(600);
 
 struct PhoneSync {
     tracker: phone::Tracker,
@@ -78,6 +82,8 @@ pub struct Agent {
     quitting: bool,
     pairing: bool,
     activity_sent: Instant,
+    /// Logins the browser just added: the only ones it may remove again.
+    added: Vec<(Uuid, Instant)>,
     phone: PhoneSync,
 }
 
@@ -109,6 +115,7 @@ impl Agent {
             quitting: false,
             pairing: false,
             activity_sent: Instant::now(),
+            added: Vec::new(),
             phone: PhoneSync {
                 tracker: phone::Tracker::default(),
                 started: false,
@@ -375,7 +382,7 @@ impl Agent {
         let paired = self.token_ok(&req);
 
         match kind {
-            "hello" => send(json!({"paired": paired, "locked": self.vault.is_none()})),
+            "hello" => send(json!({"paired": paired, "locked": self.vault.is_none(), "undo": true})),
             "pair" => {
                 if paired {
                     return send(json!({"paired": true}));
@@ -494,13 +501,26 @@ impl Agent {
                 if pw.is_empty() || browser::page_host(&url).is_none() {
                     return send(json!({"error": "bad_login"}));
                 }
+                let v = self.vault.as_ref().unwrap();
+                let is_new = browser::login_state(&v.data, &url, &user, &pw) == browser::LoginState::New;
+                // Automatic saves may add a login, never change one.
+                if !is_new && req.get("only_new").and_then(Value::as_bool).unwrap_or(false) {
+                    return send(json!({"result": "exists"}));
+                }
+                let new_id = Uuid::new_v4();
+                let entry = is_new.then(|| new_id.to_string());
+                if is_new {
+                    self.added.retain(|(_, at)| at.elapsed() < UNDO_FOR);
+                    self.added.push((new_id, Instant::now()));
+                }
                 if self.window.is_some() {
                     // The window has the vault open: let it save, so nothing gets overwritten.
-                    self.send_to_window(&ToWindow::SaveLogin { url, username: user, password: pw.to_string() });
-                    return send(json!({"result": "saved"}));
+                    let msg = ToWindow::SaveLogin { url, username: user, password: pw.to_string(), id: new_id };
+                    self.send_to_window(&msg);
+                    return send(json!({"result": "saved", "entry": entry}));
                 }
                 let v = self.vault.as_mut().unwrap();
-                let res = browser::upsert_login(&mut v.data, &url, &user, &pw);
+                let res = browser::upsert_login(&mut v.data, &url, &user, &pw, new_id);
                 let result = match res {
                     Some(browser::Upsert::Added(_)) => "added",
                     Some(browser::Upsert::Updated(_)) => "updated",
@@ -510,7 +530,29 @@ impl Agent {
                 let saved = v.save();
                 self.phone_soon();
                 match saved {
-                    Ok(()) => send(json!({"result": result})),
+                    Ok(()) => send(json!({"result": result, "entry": entry})),
+                    Err(e) => send(json!({"error": format!("{e:#}")})),
+                }
+            }
+            "undo" => {
+                self.browser_activity();
+                self.added.retain(|(_, at)| at.elapsed() < UNDO_FOR);
+                let Some(i) = self.added.iter().position(|(id, _)| id.to_string() == s("entry")) else {
+                    return send(json!({"error": "too_late"}));
+                };
+                let (entry, _) = self.added.remove(i);
+                if self.window.is_some() {
+                    self.send_to_window(&ToWindow::UndoLogin { id: entry });
+                    return send(json!({"result": "undone"}));
+                }
+                let v = self.vault.as_mut().unwrap();
+                if !browser::undo_added(&mut v.data, entry) {
+                    return send(json!({"error": "changed_since"}));
+                }
+                let saved = v.save();
+                self.phone_soon();
+                match saved {
+                    Ok(()) => send(json!({"result": "undone"})),
                     Err(e) => send(json!({"error": format!("{e:#}")})),
                 }
             }
@@ -734,6 +776,46 @@ pub fn pretty_hotkey(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// What the browser extension relies on: automatic saves only add, and undo only removes those.
+    #[test]
+    fn browser_saves_and_undoes() {
+        let dir = std::env::temp_dir().join(format!("fk-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vault.fkv");
+        let kdf = ferrokey::vault::KdfParams { m_cost: 64, t_cost: 1, p_cost: 1 };
+        let mut v = Vault::create_with(&path, "pw", kdf).unwrap();
+        let old = Uuid::new_v4();
+        browser::upsert_login(&mut v.data, "https://old.com", "me", "old", old).unwrap();
+        v.save().unwrap();
+
+        let mut a = Agent::new();
+        a.vault_path = path.clone();
+        a.cfg.phone_sync = false;
+        a.cfg.browser_tokens = vec![token_hash("t")];
+        a.vault = Some(v);
+        let mut ask = |mut req: Value| {
+            req["token"] = json!("t");
+            req["origin"] = json!(format!("chrome-extension://{}/", ferrokey::bridge::EXTENSION_ID));
+            let (tx, rx) = channel();
+            a.handle_browser(req, tx, true);
+            rx.recv().unwrap()
+        };
+        let on_disk = || Vault::open(&path, "pw").unwrap().data.entries.len();
+
+        assert_eq!(ask(json!({"type": "hello"}))["undo"], true);
+        let save = |url: &str, pw: &str| json!({"type": "save", "url": url, "username": "me", "password": pw, "only_new": true});
+        assert_eq!(ask(save("https://old.com", "other"))["result"], "exists");
+        let r = ask(save("https://new.com", "x"));
+        assert_eq!((r["result"].as_str(), on_disk()), (Some("added"), 2));
+
+        // Not a login the browser added.
+        assert_eq!(ask(json!({"type": "undo", "entry": old.to_string()}))["error"], "too_late");
+        assert_eq!(ask(json!({"type": "undo", "entry": r["entry"]}))["result"], "undone");
+        assert_eq!(on_disk(), 1);
+        assert_eq!(ask(json!({"type": "undo", "entry": r["entry"]}))["error"], "too_late");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The whole plug-in path against a real device or emulator that has the phone app:
     /// set FERROKEY_TEST_DIR to a folder with a throwaway vault.fkv and FERROKEY_TEST_PASSWORD, then
     /// `cargo test --bin ferrokey-gui -- --ignored --nocapture`.
@@ -770,7 +852,7 @@ mod tests {
 
         // A login saved from the browser goes over without pressing anything.
         let v = a.vault.as_mut().unwrap();
-        browser::upsert_login(&mut v.data, "https://example.org/login", "agent", "pw").unwrap();
+        browser::upsert_login(&mut v.data, "https://example.org/login", "agent", "pw", Uuid::new_v4()).unwrap();
         v.save().unwrap();
         a.phone_soon();
         pump(&mut a, "1 login to the phone");

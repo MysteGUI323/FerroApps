@@ -2,6 +2,7 @@
 
 use crate::entry::Entry;
 use crate::vault::VaultData;
+use uuid::Uuid;
 
 /// Lower-case host of an http(s) URL, without port or a leading "www.".
 pub fn page_host(url: &str) -> Option<String> {
@@ -141,8 +142,15 @@ pub enum Upsert {
     Unchanged(usize),
 }
 
-/// Save a login from the browser: update the password of the matching entry, or add a new one.
-pub fn upsert_login(data: &mut VaultData, page_url: &str, username: &str, password: &str) -> Option<Upsert> {
+/// Save a login from the browser: update the password of the matching entry, or add a new one
+/// (which gets the id `new_id`, so it can be undone).
+pub fn upsert_login(
+    data: &mut VaultData,
+    page_url: &str,
+    username: &str,
+    password: &str,
+    new_id: Uuid,
+) -> Option<Upsert> {
     let host = page_host(page_url)?;
     match login_state(data, page_url, username, password) {
         LoginState::Same(i) => Some(Upsert::Unchanged(i)),
@@ -154,6 +162,7 @@ pub fn upsert_login(data: &mut VaultData, page_url: &str, username: &str, passwo
         }
         LoginState::New => {
             let mut e = Entry::new(title_for(&host));
+            e.id = new_id;
             let user = username.trim();
             if user.contains('@') && !user.contains(' ') {
                 e.email = user.to_string();
@@ -166,6 +175,15 @@ pub fn upsert_login(data: &mut VaultData, page_url: &str, username: &str, passwo
             Some(Upsert::Added(data.entries.len() - 1))
         }
     }
+}
+
+/// Take back a login that was just added from the browser. False if it's gone or was edited since.
+pub fn undo_added(data: &mut VaultData, id: Uuid) -> bool {
+    let untouched = data.entries.iter().any(|e| e.id == id && e.modified == e.created);
+    if untouched {
+        data.remove(id);
+    }
+    untouched
 }
 
 /// "https://accounts.example.com/login?x" -> "https://accounts.example.com"
@@ -248,11 +266,25 @@ mod tests {
         assert_eq!(login_state(&data, u, "ME", "new"), LoginState::Changed(0));
         assert_eq!(login_state(&data, u, "other", "x"), LoginState::New);
 
-        assert_eq!(upsert_login(&mut data, u, "me", "new"), Some(Upsert::Updated(0)));
+        assert_eq!(upsert_login(&mut data, u, "me", "new", Uuid::new_v4()), Some(Upsert::Updated(0)));
         assert_eq!(data.entries[0].password, "new");
-        assert_eq!(upsert_login(&mut data, "https://www.reddit.com/login", "me@x.com", "pw"), Some(Upsert::Added(1)));
+        assert_eq!(upsert_login(&mut data, "https://www.reddit.com/login", "me@x.com", "pw", Uuid::new_v4()), Some(Upsert::Added(1)));
         let r = &data.entries[1];
         assert_eq!((r.title.as_str(), r.email.as_str(), r.urls[0].as_str()), ("Reddit", "me@x.com", "https://www.reddit.com"));
-        assert_eq!(upsert_login(&mut data, "chrome://x", "a", "b"), None);
+        assert_eq!(upsert_login(&mut data, "chrome://x", "a", "b", Uuid::new_v4()), None);
+    }
+
+    #[test]
+    fn undo_only_takes_back_an_untouched_new_login() {
+        let mut data = VaultData::default();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        upsert_login(&mut data, "https://a.com", "me", "x", a);
+        upsert_login(&mut data, "https://b.com", "me", "y", b);
+        assert!(undo_added(&mut data, a));
+        assert_eq!((data.entries.len(), data.deleted.len()), (1, 1)); // the phone hears about it
+        assert!(!undo_added(&mut data, a));
+        data.entries[0].touch(); // edited since
+        assert!(!undo_added(&mut data, b));
+        assert_eq!(data.entries.len(), 1);
     }
 }

@@ -619,9 +619,9 @@ impl App {
     }
 
     /// A login saved from the browser while this window is open.
-    fn save_browser_login(&mut self, url: &str, username: &str, password: &str) {
+    fn save_browser_login(&mut self, url: &str, username: &str, password: &str, id: Uuid) {
         let Some(v) = self.core.vault.as_mut() else { return };
-        let Some(res) = ferrokey::browser::upsert_login(&mut v.data, url, username, password) else { return };
+        let Some(res) = ferrokey::browser::upsert_login(&mut v.data, url, username, password, id) else { return };
         let (i, verb) = match res {
             ferrokey::browser::Upsert::Added(i) => (i, "Saved new login"),
             ferrokey::browser::Upsert::Updated(i) => (i, "Updated password"),
@@ -638,6 +638,31 @@ impl App {
                     self.draft = Some(fresh);
                 }
                 self.set_status(format!("{verb} for {title} from the browser"), false);
+            }
+            Err(e) => self.set_status(format!("Save failed: {e:#}"), true),
+        }
+    }
+
+    /// "Undo" was pressed in the browser right after a login was added.
+    fn undo_browser_login(&mut self, id: Uuid) {
+        if self.draft.as_ref().is_some_and(|d| d.id == id && d.dirty) {
+            return self.set_status("Not undone: you're editing that login", true);
+        }
+        let Some(v) = self.core.vault.as_mut() else { return };
+        if !ferrokey::browser::undo_added(&mut v.data, id) {
+            return;
+        }
+        let res = v.save();
+        if self.draft.as_ref().is_some_and(|d| d.id == id) {
+            self.draft = None;
+        }
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        match res {
+            Ok(()) => {
+                self.core.saved();
+                self.set_status("Removed the login the browser just saved", false);
             }
             Err(e) => self.set_status(format!("Save failed: {e:#}"), true),
         }
@@ -1144,7 +1169,10 @@ impl eframe::App for App {
                     self.core.quit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                AppEvent::SaveLogin { url, username, password } => self.save_browser_login(&url, &username, &password),
+                AppEvent::SaveLogin { url, username, password, id } => {
+                    self.save_browser_login(&url, &username, &password, id)
+                }
+                AppEvent::UndoLogin { id } => self.undo_browser_login(id),
                 AppEvent::Activity => self.core.last_activity = Instant::now(),
                 AppEvent::MergePhone { file, unchanged, last_sync } => self.merge_phone(file, unchanged, last_sync),
                 AppEvent::Phone { status, show } => {

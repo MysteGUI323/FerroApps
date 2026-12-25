@@ -1,5 +1,5 @@
 // ferrokey content script: shows a small fill menu on login fields, fills logins you
-// pick, offers strong passwords on sign-up forms, and asks to save logins after you sign in.
+// pick, offers strong passwords on sign-up forms, saves new accounts and asks to save other logins.
 // It never fills anything on its own: every fill starts with your click or key press.
 (() => {
   if (window.__ferrokeyLoaded) return;
@@ -10,10 +10,12 @@
   // ------------------------------------------------------------ field detection
   const USER_RE = /user|email|e-mail|login|account|phone|mobile|identifier|uname|signin/i;
   const OTP_RE = /otp|totp|2fa|mfa|one.?time|verif|auth.?code|security.?code|passcode/i;
+  const PASS_RE = /^(new|confirm|repeat|user|account|signup|reg)?[-_ ]?(password|passwd|pwd)[-_ ]?(confirm|confirmation|again|repeat|2)?$/i;
   const TEXTISH = new Set(["text", "email", "tel", ""]);
 
-  const visible = (el) => {
-    if (!el.isConnected || el.disabled || el.readOnly) return false;
+  const visible = (el) => !el.disabled && !el.readOnly && shown(el);
+  const shown = (el) => {
+    if (!el.isConnected) return false;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
     const cs = getComputedStyle(el);
@@ -22,22 +24,54 @@
   const attrs = (el) =>
     [el.name, el.id, el.autocomplete, el.placeholder, el.getAttribute("aria-label")].filter(Boolean).join(" ");
   const isInput = (el) => el instanceof HTMLInputElement;
-  const isPassword = (el) => isInput(el) && el.type === "password";
+  // A "show password" button turns the box into a text field: remember which ones were password boxes.
+  const wasPassword = new WeakSet();
+  const isPassword = (el) => {
+    if (!isInput(el)) return false;
+    if (el.type === "password") return !!wasPassword.add(el);
+    if (!TEXTISH.has(el.type)) return false;
+    return wasPassword.has(el) || /(new|current)-password/i.test(el.autocomplete || "") || PASS_RE.test(el.name) || PASS_RE.test(el.id);
+  };
   const isOtp = (el) => {
     if (!isInput(el) || (!TEXTISH.has(el.type) && el.type !== "number")) return false;
     if ((el.autocomplete || "").toLowerCase() === "one-time-code") return true;
     return OTP_RE.test(attrs(el)) && ((el.maxLength > 0 && el.maxLength <= 10) || el.inputMode === "numeric");
   };
   const isUser = (el) => {
-    if (!isInput(el) || !TEXTISH.has(el.type)) return false;
+    if (!isInput(el) || !TEXTISH.has(el.type) || isPassword(el)) return false;
     const ac = (el.autocomplete || "").toLowerCase();
     if (ac.includes("username") || ac === "email") return true;
     if (isOtp(el) || /search|query|coupon|promo/i.test(attrs(el))) return false;
     return el.type === "email" || USER_RE.test(attrs(el));
   };
-  const scopeOf = (el) => (el && (el.form || el.closest("form"))) || document;
-  const visibleInputs = (s) => [...s.querySelectorAll("input")].filter(visible);
-  const before = (a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  /** The form an element is in, also when either is inside a web component. */
+  function formOf(el) {
+    for (let n = el; n; ) {
+      if (n.form instanceof HTMLFormElement) return n.form;
+      const f = n.closest("form");
+      if (f) return f;
+      const root = n.getRootNode();
+      n = root instanceof ShadowRoot ? root.host : null;
+    }
+    return null;
+  }
+  /** All inputs in page order, including those inside (open) web components. */
+  function allInputs(root, out = []) {
+    for (const n of root.querySelectorAll("*")) {
+      if (isInput(n)) out.push(n);
+      else if (n.shadowRoot) allInputs(n.shadowRoot, out);
+    }
+    return out;
+  }
+  const scopeOf = (el) => (el && formOf(el)) || document;
+  const visibleInputs = (s) => allInputs(s).filter(visible);
+  /** What an event really happened on, also inside a web component. */
+  const targetOf = (e) => e.composedPath()[0] || e.target;
+  function activeField() {
+    let a = document.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  }
 
   function fieldsNear(el) {
     let s = scopeOf(el);
@@ -50,8 +84,13 @@
     const first = passwords[0];
     let users = inputs.filter(isUser);
     if (first) {
-      const prior = users.filter((u) => before(u, first));
-      users = prior.length ? prior : inputs.filter((i) => TEXTISH.has(i.type) && !isOtp(i) && before(i, first));
+      const before = inputs.slice(0, inputs.indexOf(first));
+      const prior = users.filter((u) => before.includes(u));
+      if (prior.length) users = prior;
+      else if (!users.length || s === document) users = before.filter((i) => TEXTISH.has(i.type) && !isOtp(i));
+      // You sign in with the email or username, not the phone number asked for after it.
+      const named = users.filter((u) => u.type !== "tel" && !/phone|mobile/i.test(attrs(u)));
+      if (named.length) users = named;
     }
     const user = first ? users[users.length - 1] : users[0];
     const isNew =
@@ -63,8 +102,9 @@
   // Tell the background which frames have login forms (so popup fills go to the right frame).
   let reported = "";
   function reportForms() {
+    for (const i of document.querySelectorAll("input[type=password]")) wasPassword.add(i);
     if (reported === location.href) return;
-    if ([...document.querySelectorAll("input")].some((i) => visible(i) && (isPassword(i) || isUser(i)))) {
+    if (allInputs(document).filter((i) => isPassword(i) || isUser(i)).some(visible)) {
       reported = location.href;
       send({ type: "cs:hasForm" });
     }
@@ -93,8 +133,8 @@
   function fillNow(creds, near) {
     const anchorEl =
       near ||
-      (isInput(document.activeElement) && isLoginField(document.activeElement) ? document.activeElement : null) ||
-      [...document.querySelectorAll("input")].find((i) => visible(i) && (isPassword(i) || isUser(i)));
+      (isInput(activeField()) && isLoginField(activeField()) ? activeField() : null) ||
+      allInputs(document).find((i) => visible(i) && (isPassword(i) || isUser(i)));
     if (!anchorEl) return false;
     const f = fieldsNear(anchorEl);
     let did = false;
@@ -243,7 +283,7 @@
     const f = fieldsNear(field);
     const wantsNew = isPassword(field) && (f.isNew || (field.autocomplete || "").includes("new-password"));
     const resp = await send({ type: "cs:logins" });
-    if (stamp !== openedAt || anchor !== field || document.activeElement !== field) return;
+    if (stamp !== openedAt || anchor !== field || activeField() !== field) return;
     const parts = [];
     if (resp && resp.state === "locked") {
       parts.push({
@@ -301,7 +341,7 @@
   document.addEventListener(
     "focusin",
     (e) => {
-      const t = e.target;
+      const t = targetOf(e);
       if (filling || !e.isTrusted || !isInput(t) || !visible(t)) return;
       if (isLoginField(t) && !t.value) openMenu(t);
       else if (anchor) hideMenu();
@@ -311,7 +351,7 @@
   document.addEventListener(
     "click",
     (e) => {
-      const t = e.target;
+      const t = targetOf(e);
       if (e.isTrusted && isInput(t) && isLoginField(t) && anchor !== t && visible(t)) openMenu(t);
     },
     true
@@ -320,7 +360,7 @@
   document.addEventListener(
     "input",
     (e) => {
-      if (e.isTrusted && anchor && e.target === anchor) hideMenu();
+      if (e.isTrusted && anchor && targetOf(e) === anchor) hideMenu();
     },
     true
   );
@@ -328,7 +368,7 @@
     "focusout",
     () => {
       setTimeout(() => {
-        if (anchor && document.activeElement !== anchor) hideMenu();
+        if (anchor && activeField() !== anchor) hideMenu();
       }, 150);
     },
     true
@@ -336,7 +376,7 @@
   document.addEventListener(
     "keydown",
     (e) => {
-      if (!e.isTrusted || !anchor || !ui || ui.menu.hidden || document.activeElement !== anchor) return;
+      if (!e.isTrusted || !anchor || !ui || ui.menu.hidden || activeField() !== anchor) return;
       if (e.key === "ArrowDown" && rows.length) {
         setSel((sel + 1) % rows.length);
         e.preventDefault();
@@ -357,35 +397,60 @@
   addEventListener("scroll", placeMenu, true);
   addEventListener("resize", placeMenu);
 
-  // ------------------------------------------------------------ save offers
+  // ------------------------------------------------------------ noticing sign-ins and sign-ups
+  const LOGIN_RE = /\b(log ?-?(in|on)|sign ?-?in)\b/i;
+  const SIGNUP_RE = /\b(sign ?-?(up|me up)|register|join|create(?! .*\b(user|member|key|token|project)\b)|get started|start)\b/i;
+  const SUBMIT_RE = /\b(continue|next|submit|save|done|finish|complete|confirm|proceed|agree|update|change password)\b/i;
+  const NOT_SUBMIT_RE = /\b(cancel|back|forgot|show|hide|already|have an account|generate|resend|(with|via|using) (google|apple|facebook|microsoft|github|discord|twitter|x|sso)|passkey)\b/i;
+  const SIGNUP_URL_RE = /sign-?_?up|register|registration|join|(create|new)-?_?account/i;
+  const labelOf = (b) =>
+    (b.textContent || b.value || b.getAttribute("aria-label") || b.title || "").replace(/\s+/g, " ").trim();
+  const submits = (b) => (b.localName === "button" || b.localName === "input") && /^(submit|image)$/.test(b.type) && !!formOf(b);
+
   let lastUser = ""; // remembers the username across two-step logins (username page, then password page)
   let lastSent = { key: "", at: 0 };
 
-  function capture(from) {
-    const f = fieldsNear(from);
-    const filled = f.passwords.filter((p) => p.value);
+  function rememberUser(field) {
+    if (!field || !field.value.trim()) return;
+    lastUser = field.value.trim();
+    send({ type: "cs:user", username: lastUser }); // the password may be on the next page
+  }
+  /** A username the form carries along without letting you edit it. */
+  const fixedUser = (scope) =>
+    allInputs(scope).find(
+      (i) => i.value && (i.readOnly || i.type === "hidden") && ((i.autocomplete || "").includes("username") || /^(e-?mail|user_?name)$/i.test(i.name))
+    );
+
+  /** Something was submitted. `button` is what you pressed, if known. */
+  function capture(scope, button) {
+    const inputs = visibleInputs(scope);
+    const pw = inputs.find((i) => isPassword(i) && i.value);
+    if (!pw) return rememberUser(inputs.find((i) => isUser(i) && i.value));
+    const f = fieldsNear(pw);
+    const v = f.passwords.map((p) => p.value).filter(Boolean);
+    // Sign-up or change-password form: the new password is the one typed twice (or the last one).
+    const password = v.find((x, i) => v.indexOf(x) !== i) || v[v.length - 1];
+    const fixed = fixedUser(f.scope);
     if (f.user && f.user.value) lastUser = f.user.value.trim();
-    if (!filled.length) return;
-    let password;
-    if (filled.length >= 2) {
-      // Sign-up or change-password form: the new password is the one typed twice (or the last one).
-      const v = filled.map((p) => p.value);
-      password = v.find((x, i) => v.indexOf(x) !== i) || v[v.length - 1];
-    } else {
-      password = filled[0].value;
-    }
-    const username = (f.user && f.user.value.trim()) || lastUser;
+    const username = (f.user && f.user.value.trim()) || (fixed && fixed.value.trim()) || lastUser;
     if (lastFilled && lastFilled.password === password && lastFilled.username === username) return;
     const key = username + "\u0000" + password;
     if (key === lastSent.key && Date.now() - lastSent.at < 4000) return;
     lastSent = { key, at: Date.now() };
-    send({ type: "cs:submitted", username, password });
+
+    const text = button ? labelOf(button) : "";
+    const signup =
+      f.passwords.length <= 2 &&
+      (SIGNUP_RE.test(text) || (!LOGIN_RE.test(text) && (f.isNew || SIGNUP_URL_RE.test(location.pathname + location.hash))));
+    const path = location.pathname;
+    send({ type: "cs:submitted", username, password, signup, path }).then((r) => r && r.watch && watchOutcome(path));
   }
+  const incomplete = (form, b) => !!form && !form.noValidate && !(b && b.formNoValidate) && !form.matches(":valid");
 
   document.addEventListener(
     "submit",
     (e) => {
-      if (e.isTrusted) capture(e.target.querySelector("input[type=password]") || e.target);
+      if (e.isTrusted && e.target instanceof HTMLFormElement) capture(e.target, e.submitter);
     },
     true
   );
@@ -393,64 +458,143 @@
     "click",
     (e) => {
       if (!e.isTrusted) return;
-      const b = e.target.closest && e.target.closest("button, input[type=submit], input[type=button], [role=button], a");
+      reportForms();
+      const b = e.composedPath().find(
+        (n) => n instanceof Element && n.matches("button, input[type=submit], input[type=image], input[type=button], [role=button], a")
+      );
       if (!b) return;
-      const text = (b.textContent || b.value || b.getAttribute("aria-label") || "").trim();
-      const isSubmit =
-        (b.tagName === "BUTTON" && (b.type === "submit" || !b.getAttribute("type")) && b.form) ||
-        (b.tagName === "INPUT" && b.type === "submit") ||
-        /^(log ?in|sign ?in|sign ?up|register|create( an)? account|continue|next|submit|save|change password|update)$/i.test(text);
-      if (!isSubmit) return;
-      const pw = (b.form || b.closest("form") || document).querySelector("input[type=password]");
-      const user = !pw && [...(b.form || document).querySelectorAll("input")].find((i) => visible(i) && isUser(i));
-      if (user && user.value) lastUser = user.value.trim();
-      if (pw) capture(pw);
+      const text = labelOf(b);
+      // A link to another page ("Log in instead") leaves the form, it doesn't send it.
+      if (b.localName === "a" && /^https?:/.test(b.href) && b.href.split("#")[0] !== location.href.split("#")[0]) return;
+      if (!text || NOT_SUBMIT_RE.test(text)) return;
+      const known = text.length <= 40 && (LOGIN_RE.test(text) || SIGNUP_RE.test(text) || SUBMIT_RE.test(text));
+      if (!submits(b) && !known) return;
+      const form = formOf(b);
+      if (submits(b) && incomplete(form, b)) return; // the browser is about to complain about a field
+      capture(form || document, b);
     },
     true
   );
   document.addEventListener(
     "keydown",
     (e) => {
-      if (e.isTrusted && e.key === "Enter" && isInput(e.target) && (!anchor || sel < 0)) {
-        if (isPassword(e.target)) capture(e.target);
-        else if (isUser(e.target) && e.target.value) lastUser = e.target.value.trim();
-      }
+      const t = targetOf(e);
+      if (!e.isTrusted || e.key !== "Enter" || !isInput(t) || (anchor && sel >= 0) || !(isPassword(t) || isUser(t))) return;
+      const form = formOf(t);
+      if (incomplete(form)) return;
+      const button = form && [...form.querySelectorAll("button, input")].find(submits);
+      capture(form || document, button);
     },
     true
   );
 
+  // ------------------------------------------------------------ did the sign-up work?
+  /** Is the sign-up form (from a page at `path`) still, or again, on screen? */
+  function signupFormShown(path) {
+    const pws = allInputs(document).filter((i) => isPassword(i) && shown(i));
+    return pws.length > 0 && (location.pathname === path || pws.length > 1 || pws.some((p) => (p.autocomplete || "").includes("new-password")));
+  }
+
+  let watching = null;
+  /** Wait for the form to go away (it worked) or stay (can't tell: ask). */
+  function watchOutcome(path) {
+    clearInterval(watching);
+    const start = Date.now();
+    let goneAt = 0;
+    watching = setInterval(() => {
+      const now = Date.now();
+      const finish = (type) => {
+        clearInterval(watching);
+        send({ type }).then(showOffer);
+      };
+      if (signupFormShown(path)) {
+        goneAt = 0;
+        const refused = now - start > 1000 && allInputs(document).some((i) => i.getAttribute("aria-invalid") === "true" && shown(i));
+        if (refused || now - start > 15000) finish("cs:unsure");
+      } else {
+        goneAt = goneAt || now;
+        if (now - goneAt > 1500) finish("cs:worked");
+      }
+    }, 250);
+  }
+
+  // ------------------------------------------------------------ the box in the corner
+  let boxTimer = null;
+  let boxKey = "";
+
+  /** Show what the background says about the login just submitted; null = nothing (any more). */
   function showOffer(o) {
-    if (!isTop || !o) return;
+    if (!isTop) return;
+    clearTimeout(boxTimer);
+    if (!o) {
+      if (ui) ui.bar.hidden = true;
+      return;
+    }
+    if (o.mode === "auto") {
+      // We're on the page after a sign-up. Give it a moment to draw, then see if the form is back.
+      if (!watching) setTimeout(() => send({ type: signupFormShown(o.path) || o.age > 60000 ? "cs:unsure" : "cs:worked" }).then(showOffer), 1500);
+      return;
+    }
+    const recheck = () => send({ type: "cs:pendingOffer" }).then(showOffer);
+    if (o.mode === "locked") boxTimer = setTimeout(recheck, 2000); // saves itself once unlocked
+    if (o.mode === "saved") boxTimer = setTimeout(() => showOffer(null), Math.max(1000, 12000 - o.age));
+
     const bar = getUI().bar;
-    bar.replaceChildren();
-    const update = o.state === "changed";
+    const key = JSON.stringify([o.mode, o.state, o.site, o.username, o.error]);
+    if (key === boxKey && !bar.hidden) return; // already showing; don't swap buttons under the mouse
+    boxKey = key;
+    const text = {
+      ask: o.state === "changed" ? `Update password for ${o.title || o.site}?` : `Save login for ${o.site}?`,
+      locked: "Unlock to save this login",
+      saved: `Saved login for ${o.site}`,
+    }[o.mode];
     const x = el("button", "x", "×");
-    x.title = "Not now";
-    bar.append(x, el("div", "title", update ? `Update password for ${o.title || o.site}?` : `Save login for ${o.site}?`));
-    bar.append(el("div", "sub", o.username ? `as ${o.username}` : "No username on this form"));
+    x.title = o.mode === "saved" ? "Close" : "Not now";
+    const who = o.username ? `as ${o.username}` : "No username on this form";
+    const sub = o.error ? "Couldn't save: " + o.error : o.mode === "locked" ? `${o.site} · ${who}` : who;
+    bar.replaceChildren(x, el("div", "title", text), el("div", "sub", sub));
     const btns = el("div", "btns");
-    const yes = el("button", "b primary", update ? "Update" : "Save");
-    const no = el("button", "b", "Not now");
-    btns.append(yes, no);
-    bar.append(btns);
-    const close = () => {
-      bar.hidden = true;
-    };
-    yes.addEventListener("click", async (e) => {
-      if (!e.isTrusted || !reallyVisible(e)) return;
-      yes.disabled = no.disabled = true;
-      const r = await send({ type: "cs:saveOffer" });
-      bar.replaceChildren(
-        el("div", "title", r && !r.error ? "Saved to ferrokey" : "Couldn't save: " + ((r && r.error) || "no answer"))
-      );
-      setTimeout(close, 2200);
-    });
-    for (const b of [no, x])
-      b.addEventListener("click", (e) => {
-        if (!e.isTrusted) return;
-        send({ type: "cs:dismissOffer" });
-        close();
+    const button = (label, primary, action) => {
+      const b = el("button", "b" + (primary ? " primary" : ""), label);
+      b.addEventListener("click", async (e) => {
+        if (!e.isTrusted || !reallyVisible(e)) return;
+        for (const other of btns.children) other.disabled = true;
+        await action();
       });
+      btns.append(b);
+    };
+    const say = (message) => {
+      clearTimeout(boxTimer);
+      boxKey = "";
+      bar.replaceChildren(el("div", "title", message));
+      boxTimer = setTimeout(() => showOffer(null), 2200);
+    };
+    const dismiss = async () => {
+      await send({ type: "cs:dismissOffer" });
+      showOffer(null);
+    };
+    if (o.mode === "ask") {
+      button(o.state === "changed" ? "Update" : "Save", true, async () => {
+        const r = await send({ type: "cs:saveOffer" });
+        say(r && !r.error ? "Saved to ferrokey" : "Couldn't save: " + ((r && r.error) || "no answer"));
+      });
+      button("Not now", false, dismiss);
+    } else if (o.mode === "locked") {
+      button("Unlock", true, async () => {
+        await send({ type: "cs:unlockOffer" });
+        boxKey = ""; // the next recheck draws fresh buttons, in case you closed ferrokey without unlocking
+      });
+      button("Not now", false, dismiss);
+    } else if (o.canUndo) {
+      button("Undo", false, async () => {
+        const r = await send({ type: "cs:undoSave" });
+        say(r && !r.error ? "Removed from ferrokey" : r && r.error === "locked" ? "Unlock ferrokey to remove it" : "Couldn't undo; remove it in ferrokey");
+      });
+    }
+    x.addEventListener("click", (e) => {
+      if (e.isTrusted) dismiss();
+    });
+    if (btns.children.length) bar.append(btns);
     bar.hidden = false;
   }
 

@@ -8,6 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use ferrokey::autotype;
@@ -23,7 +24,8 @@ pub enum AppEvent {
     Open,
     Lock,
     Quit,
-    SaveLogin { url: String, username: String, password: Zeroizing<String> },
+    SaveLogin { url: String, username: String, password: Zeroizing<String>, id: Uuid },
+    UndoLogin { id: Uuid },
     Activity,
     MergePhone { file: Option<PathBuf>, unchanged: bool, last_sync: Option<i64> },
     Phone { status: PhoneStatus, show: bool },
@@ -100,9 +102,10 @@ impl Core {
                         ToWindow::Open => AppEvent::Open,
                         ToWindow::Lock => AppEvent::Lock,
                         ToWindow::Quit => AppEvent::Quit,
-                        ToWindow::SaveLogin { url, username, password } => {
-                            AppEvent::SaveLogin { url, username, password: Zeroizing::new(password) }
+                        ToWindow::SaveLogin { url, username, password, id } => {
+                            AppEvent::SaveLogin { url, username, password: Zeroizing::new(password), id }
                         }
+                        ToWindow::UndoLogin { id } => AppEvent::UndoLogin { id },
                         ToWindow::Activity => AppEvent::Activity,
                         ToWindow::MergePhone { file, unchanged, last_sync } => {
                             AppEvent::MergePhone { file, unchanged, last_sync }

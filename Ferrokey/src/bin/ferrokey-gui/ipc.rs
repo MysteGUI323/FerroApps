@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use ferrokey::matcher::WindowInfo;
 use ferrokey::sync::Report;
 use ferrokey::window::ActiveWindow;
+use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct PhoneStatus {
@@ -56,7 +57,10 @@ pub enum ToWindow {
     Lock,
     Quit,
     /// A login to save, coming from the browser extension.
-    SaveLogin { url: String, username: String, password: String },
+    /// `id` is for the new entry, if one is added.
+    SaveLogin { url: String, username: String, password: String, id: Uuid },
+    /// Take back a login just added from the browser.
+    UndoLogin { id: Uuid },
     /// The browser extension was used: counts as activity for auto-lock.
     Activity,
     /// Merge the phone's vault (an encrypted file on disk) into the open one. Answer with

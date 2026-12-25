@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ferrokey",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Fill and save logins with the ferrokey desktop app.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA41vo3bvvSuEW5TKhMznXaq7eNyvNFjF46ZZqDP4fRlvEOJw7giG0YylEGvHrmW841IFbfA8bedZ0n2BoZZNwPJ08w0iPBJSQ8qWVCmNr3AKektuFMin/a+qim1vyqyf5H23wonmC7wgoK9dTUB6FW5eoBOB3MNivWpzyHQwJIW+LH2oCUvKWYl+zQIuDCGuRUW33j2qcQrQeZfCSOrOkE9QxwOA/QNqrUkzjRtPxLUMGComZyZWCFN0yQbdfP7M/K3mHUQslguVGsENx8oaiVPCXncZL2DemXSJ1CxQt2gQgnyPwbnV3b2w9vSIcKFbDpaTOlCmUlLIZkYd1G3hE2wIDAQAB",
   "permissions": [
