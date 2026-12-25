@@ -1,0 +1,44 @@
+@new
+@page size=letter margins=72
+@write
+{style=Title}Text formatting
+{style=Subtitle}Every line says how it should look. Anything that doesn't match is worth reporting.
+# Words
+This sentence has **bold**, *italic*, __underlined__, ~~struck out~~ and [bold italic underlined]{b i u} words.
+[This is in capitals although it was typed in small letters.]{caps}
+Water is H[2]{sub}O, and the area is 25 m[2]{sup}.
+Colours: [red]{color=#C00000}, [green]{color=#2E7D32}, [blue]{color=#1F4E9E} and [orange]{color=#E87828}.
+Highlights: [yellow]{mark=#FFFF00}, [light green]{mark=#00FF00} and [white on dark blue]{mark=#000080 color=#FFFFFF}.
+Sizes: [8 points]{size=8}, [11 points]{size=11}, [16 points]{size=16}, [24 points]{size=24}.
+Fonts: [Arial]{font=Arial}, [Times New Roman]{font="Times New Roman"}, [Georgia]{font=Georgia}, [Courier New]{font="Courier New"}, [Verdana]{font=Verdana}.
+A link to [the Rust website](https://www.rust-lang.org/) in the middle of a sentence.
+# Paragraphs
+This paragraph is aligned to the left. It is long enough to run over more than one line, so you can see that the right edge is ragged while the left edge is straight.
+{align=center}This paragraph is centred. It is long enough to run over more than one line, so you can see that both edges are ragged and the text sits in the middle.
+{align=right}This paragraph is aligned to the right. It is long enough to run over more than one line, so you can see that the left edge is ragged and the right edge is straight.
+{align=justify}This paragraph is justified. It is long enough to run over more than one line, so you can see that both edges are straight, apart from the last line, which simply ends where the words end.
+{left=36 right=36}This paragraph is indented by half an inch on both sides, so it is narrower than the ones around it and starts further in.
+{first=36}Only the first line of this paragraph is indented by half an inch. The lines after it start at the margin again, the way paragraphs look in a printed novel.
+{left=36 first=-36}This is a hanging indent: the first line starts at the margin, and every line after it is indented by half an inch, as in a list of sources.
+{line=2}This paragraph has double line spacing. It is long enough to run over more than one line, so the gap between its lines is easy to compare with the paragraphs above it.
+{shade=#FFF2CC}This paragraph has a light yellow background from margin to margin.
+{rule=#E87828}This paragraph has an orange line under it.
+> This is a quotation: italic, grey and indented on both sides.
+# Headings
+## Heading 2
+### Heading 3
+#### Heading 4
+Ordinary text after the headings.
+# Tabs and line breaks
+{tabs=300r. after=0}Soup<tab>4.50
+{tabs=300r. after=0}Bread and butter<tab>2.75
+{tabs=300r.}Coffee<tab>3.00
+The three prices above line up on the right, with dots leading to them.
+This line ends here,<br>and this one belongs to the same paragraph.
+# Special characters
+Quotes and dashes: “double”, ‘single’, an en dash – like this – and an em dash — like that.
+Accents: café, naïve, Zürich, Łódź, España, smörgåsbord, İstanbul.
+Greek and Cyrillic: Αθήνα, Москва.
+Symbols: © ® ™ € £ ¥ § ¶ ° ± × ÷ ≈ ≠ ≤ ≥ → ∞ ½ ¼.
+Characters that files often trip over: & < > " ' \\ / \{ \} \[ \] \* \_ \~ \|
+Several     spaces     in     a     row     stay     as     they     are.

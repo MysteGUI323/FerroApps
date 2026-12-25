@@ -1,0 +1,24 @@
+@new
+@page size=a4 landscape margins=60,72,60,72 header=30 footer=30
+@header
+{tabs=697.9r rule=#A6A6A6}Pictures and pages<tab>FerroDoc test document
+@footer
+{align=center}Page {page} of {pages}
+@write
+{style=Title align=center}Pictures and pages
+{align=center}This document is A4 in landscape. Every page has a header with a line under it, and “Page X of 4” at the bottom.
+{align=center}![A drawing of hills at dusk](hills.jpg){width=420}
+{align=center}*A JPEG picture, centred, with a caption.*
+===
+# A chart
+![Bar chart of volunteers per month, from 12 in January to 34 in June](chart.png){width=460}
+The picture above is a PNG. Its text should be sharp, not blurred.
+{break}# Pictures in text and in tables
+A small picture ![tree](tree.png){height=16} can sit inside a sentence, on the same line as the words.
+{shade=#DDEBF7}On a coloured background ![tree](tree.png){height=40} the corners of a transparent picture show the background, not a white or black square.
+{widths=120,560 border=#BFBFBF}
+| {align=center}![tree](tree.png){width=80} | **Beech**<p>Grows to about 30 metres. The leaves turn copper in autumn and often stay on young trees all winter. |
+| {align=center}![hills](hills.jpg){width=100} | **Hills**<p>A picture and text next to each other, held in place by a table. |
+===
+# The last page
+There was a page break right before this heading, so it should be at the top of page 4.

@@ -1,0 +1,20 @@
+@new
+@page size=letter margins=72
+@write
+{align=right after=0}**Beechwood Community Garden**
+{align=right after=0}12 Orchard Lane
+{align=right after=24}Beechwood
+{after=24}15 January 2027
+Dear neighbours,
+The garden opens again on **Saturday, 6 March 2027**, and we would love to see you there. The gate will be open from 10:00 to 16:00. Come for ten minutes or stay all day.
+There is plenty to do for every age and every back:
+- filling the new raised beds, which are high enough to work at from a chair
+- sowing peas, spinach and broad beans
+- painting signs with the children
+- keeping the kettle warm
+You don't need to bring anything. Gloves and tools are in the shed, and there will be soup at noon. If you have seedlings or seeds to spare, the swap table is by the gate.
+Would you like a bed of your own this year? We have eight left. Please tell us by **20 February**, so that we can draw lots if more than eight people ask.
+We look forward to a green year with you.
+{before=12 after=30}With kind regards,
+{after=0}The garden team
+{after=0 color=#595959 size=9.5}garden@example.com

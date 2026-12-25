@@ -1,0 +1,73 @@
+@new
+@page size=letter margins=72
+@header
+{align=right color=#7F7F7F size=9}A year in the community garden
+@footer
+{align=center size=9}{page} / {pages}
+@write
+{style=Title}A year in the community garden
+{style=Subtitle}What we planted, what we learned and what we would do again
+> This is a made-up report. It is here to test a longer document: headings, page breaks, tables, pictures and plenty of ordinary text.
+# Summary
+The garden had its best year so far. Thirty-four people came regularly by June, up from twelve in January. The beds gave about 410 kilograms of vegetables, half of which went to the kitchen of the old school. Two things went wrong: the pump failed in July, and slugs ate almost every lettuce we planted before May.
+For next year we suggest three changes:
+1. Buy a second pump and keep it in the shed.
+2. Plant lettuce later, and under fleece.
+3. Open on Wednesday evenings as well, because many people work on Saturdays.
+# How the year went
+## Winter
+January was for planning. We drew the beds on paper, counted the seeds we had kept and argued about potatoes. Some of us wanted a whole bed of them; others said that potatoes are cheap and beds are not. In the end we planted half a bed and used the other half for garlic, which had already been sitting in a box for too long.
+The frost in February was harder than expected. It broke two water pipes near the gate, both of them old ones that had never been insulated. We replaced them ourselves in one afternoon. The new pipes have a valve at the lowest point, so they can be emptied in autumn, and there is now a note on the inside of the shed door that says when to do it.
+## Spring
+The first open day brought twenty-six visitors, and nine of them came back the week after. What helped most was having small, clear jobs ready: a tray to fill, a row to sow, a sign to paint. People who are new don't want to stand around and ask. A list on a board by the gate, with a tick box next to each job, did more than any speech.
+We sowed peas, spinach, carrots and radishes in March, and beans and squash in May. The peas did well. The carrots did not: the soil in bed four is heavy, and most carrots came out short and forked. They tasted fine, but nobody wanted to peel them.
+{align=center}![Bar chart of volunteers per month, from 12 in January to 34 in June](chart.png){width=380}
+{align=center size=9 color=#595959}Volunteers per month in the first half of the year
+## Summer
+From June on there was more to pick than to plant. We learned to pick beans every second day, because after three days they are tough. Two people kept a notebook of what was picked and how much it weighed, which is why this report has numbers at all.
+The pump failed on 11 July, in the hottest week of the year. For nine days we carried water in cans from the school, about 600 litres a day. It worked, because eighteen people each took one evening, but nobody wants to do it again. The repair took so long because the part had to be ordered. A spare pump would have cost less than the part and the lost lettuce together.
+Slugs were the other problem. We tried beer traps, copper tape and going out with a torch at night. The torch worked best, and it turned into a small social event of its own. What worked even better was waiting: lettuce planted after the middle of May was hardly touched.
+## Autumn
+We harvested the squash in the last week of September and the last tomatoes in the first week of October. The harvest dinner had sixty guests at one long table. The soup was made from what was left in the beds, and there was none of it left at the end.
+In November we covered the empty beds with leaves, emptied the pipes and oiled the tools. The garden looks bare now, but the garlic for next year is already in the ground.
+# The harvest in numbers
+{widths=168,100,100,100 border=#BFBFBF}
+| {shade=#E2EFDA}Vegetable | {shade=#E2EFDA}Beds | {shade=#E2EFDA}Kilograms | {shade=#E2EFDA}Per bed |
+|:---|---:|---:|---:|
+| Beans | 2 | 64 | 32 |
+| Carrots | 1 | 18 | 18 |
+| Courgettes | 1 | 71 | 71 |
+| Garlic | 0.5 | 9 | 18 |
+| Peas | 1.5 | 24 | 16 |
+| Potatoes | 0.5 | 31 | 62 |
+| Spinach | 1 | 15 | 15 |
+| Squash | 2 | 92 | 46 |
+| Tomatoes | 2.5 | 86 | 34.4 |
+| {b}Together | {b}12 | {b}410 | {b}34.2 |
+{before=10}Courgettes gave the most for the space they took. That doesn't mean we should grow more of them: by August people were leaving them on each other's doorsteps.
+# What we would do again
+- **The job board.** It costs nothing, and new people start working within minutes.
+- **The notebook.** Weighing the harvest takes a minute and settles many arguments.
+- **Raised beds.** Four people told us that they could not have joined without them.
+- **The harvest dinner.** It is the reason why half of us stay until autumn.
+# What we would change
+## Water
+One pump is not enough. A second one of the same kind costs about as much as the repair did, and it can be used for the lower beds while the first one works. We should also collect more rain. The shed roof could fill two more barrels, and it needs only a gutter and a few metres of pipe.
+## Soil
+Bed four needs sand and compost before anything with a long root goes into it. We suggest growing beans there next year, which don't mind heavy soil, and moving the carrots to bed seven.
+## Opening hours
+Saturday is a good day for families and a bad one for people who work in shops. In a short survey in October, eleven out of thirty-one people said that they would come more often on a weekday evening. We would like to try Wednesdays from 17:00 to 20:00 between April and September.
+# Plan for next year
+{widths=130,338 border=#BFBFBF}
+| {shade=#E2EFDA}Month | {shade=#E2EFDA}What happens |
+|---|---|
+| January | Order seeds, buy the second pump |
+| February | Repair the shed roof, add the gutter |
+| March | Open day, sow peas and spinach |
+| April | Wednesday evenings begin |
+| May | Plant tomatoes, beans, squash and lettuce |
+| June to August | Pick, water, look for slugs |
+| September | Harvest dinner |
+| October | Plant garlic, spread compost |
+| November | Empty the pipes, cover the beds |
+{before=10}If you would like to help with any of this, come by on a Saturday. The gate is open, and there is always a job on the board.

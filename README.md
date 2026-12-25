@@ -6,6 +6,7 @@ Small Windows apps written in Rust, all with the same orange icon style.
 |---|---|---|
 | **FerroCalc** | [`FerroCalc`](FerroCalc) | Scientific calculator with textbook-style display and exact answers |
 | **FerroCam** | [`FerroCam`](FerroCam) | Webcam app with photo, recording and a virtual camera |
+| **FerroDoc** | [`FerroDoc`](FerroDoc) | Word processor that opens and saves Word documents (`.docx`) |
 | **Ferrokey** | [`Ferrokey`](Ferrokey) | Local password manager that types your logins, with a browser extension and an [Android app](Ferrokey/android) |
 | **Ferronote** | [`Notepad alternative`](Notepad%20alternative) | Lightweight Notepad replacement |
 | Ferro icons | [`Icons`](Icons) | The shared icon set and the tool that draws it |

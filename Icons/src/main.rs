@@ -8,19 +8,20 @@ use resvg::{
 };
 use std::{fs, path::Path};
 
-const APPS: [&str; 4] = ["ferrokey", "ferronote", "ferrocalc", "ferrocam"];
+const APPS: [&str; 5] = ["ferrokey", "ferronote", "ferrocalc", "ferrocam", "ferrodoc"];
 /// Sizes Windows picks from, 100% to 200% scaling.
 const ICO_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 
 /// What gets written where, relative to the FerroApps folder.
 /// New app: add its SVG, its name to `APPS` and its files here.
-const ICOS: [(&str, &str); 4] = [
+const ICOS: [(&str, &str); 5] = [
     ("ferrokey", "Ferrokey/assets/ferrokey.ico"),
     ("ferronote", "Notepad alternative/assets/icon.ico"),
     ("ferrocalc", "FerroCalc/assets/icon.ico"),
     ("ferrocam", "FerroCam/assets/icon.ico"),
+    ("ferrodoc", "FerroDoc/assets/icon.ico"),
 ];
-const PNGS: [(&str, u32, &str); 10] = [
+const PNGS: [(&str, u32, &str); 11] = [
     ("ferrokey", 256, "Ferrokey/assets/icon.png"),
     ("ferrokey", 32, "Ferrokey/assets/tray.png"),
     ("ferrokey", 16, "Ferrokey/extension/icons/icon16.png"),
@@ -31,6 +32,7 @@ const PNGS: [(&str, u32, &str); 10] = [
     ("ferrocalc", 256, "FerroCalc/assets/icon.png"),
     ("ferrocam", 256, "FerroCam/assets/icon.png"),
     ("ferrocam", 32, "FerroCam/assets/tray.png"),
+    ("ferrodoc", 256, "FerroDoc/assets/icon.png"),
 ];
 
 fn main() -> Result<()> {

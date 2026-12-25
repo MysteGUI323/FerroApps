@@ -1,0 +1,88 @@
+@new
+@page size=letter margins=72
+@write
+{style=Title}Lists and tables
+# Lists
+Bullets, three levels deep:
+- Kitchen
+  - Fridge
+    - Clean the shelves
+    - Throw out what is old
+  - Oven
+- Bathroom
+- Hall
+Numbers, with letters and Roman numerals below them:
+1. Prepare the bed
+  1. Remove the weeds
+  2. Loosen the soil
+    1. by hand near roots
+    2. with a fork elsewhere
+  3. Rake it level
+2. Sow the seeds
+3. Water gently
+A second numbered list starts at 1 again:
+1. First
+2. Second
+This list continues after a sentence in between:
+3. Third
+4. Fourth
+# Tables
+A table with a dark header, amounts on the right and a total:
+{widths=228,80,80,80 border=#BFBFBF}
+| {shade=#2F5496 color=#FFFFFF}Item | {shade=#2F5496 color=#FFFFFF}Number | {shade=#2F5496 color=#FFFFFF}Price | {shade=#2F5496 color=#FFFFFF}Total |
+|:---|---:|---:|---:|
+| Tomato plants | 12 | 3.50 | 42.00 |
+| Bags of compost | 6 | 8.25 | 49.50 |
+| Watering can | 1 | 19.00 | 19.00 |
+| {b shade=#F2F2F2}Sum | {shade=#F2F2F2} | {shade=#F2F2F2} | {b shade=#F2F2F2}110.50 |
+{before=10}Joined cells: “Morning” covers two columns, “Hall” covers two rows.
+| {b}Room | {b align=center}Morning | << | {b}Evening |
+| **Hall** | Yoga | Chess | Choir |
+| ^^ | Drawing | French | Theatre |
+| **Studio** | Pottery | closed | Pottery |
+{before=10}A table without lines, as used for layout:
+{widths=100,368 border=none}
+| *Where* | The old school, second floor |
+| *When* | Every Thursday from 18:00 to 20:00 |
+| *Bring* | Something to write with,<p>and a cup if you want tea |
+{before=10}Two lines in a cell and red words, in a table centred on the page:
+{widths=150,150 align=center}
+| **For** | **Against** |
+| Cheap<p>Quick to build | [Noisy]{color=#C00000}<p>Hard to repair |
+
+# A table over two pages
+The header row should be repeated at the top of the next page.
+{widths=60,204,204 border=#BFBFBF}
+| {shade=#E2EFDA}Week | {shade=#E2EFDA}Task | {shade=#E2EFDA}Who |
+|---|---|---|
+| 1 | Clear the paths | Morning group |
+| 2 | Repair the fence | Evening group |
+| 3 | Sow carrots and radishes | Everyone |
+| 4 | Clean the water butts | Morning group |
+| 5 | Plant potatoes | Evening group |
+| 6 | Mow the meadow | Everyone |
+| 7 | Thin the seedlings | Morning group |
+| 8 | Stake the tomatoes | Evening group |
+| 9 | Check for slugs | Everyone |
+| 10 | Pick the first beans | Morning group |
+| 11 | Clear the paths | Evening group |
+| 12 | Repair the fence | Everyone |
+| 13 | Sow carrots and radishes | Morning group |
+| 14 | Clean the water butts | Evening group |
+| 15 | Plant potatoes | Everyone |
+| 16 | Mow the meadow | Morning group |
+| 17 | Thin the seedlings | Evening group |
+| 18 | Stake the tomatoes | Everyone |
+| 19 | Check for slugs | Morning group |
+| 20 | Pick the first beans | Evening group |
+| 21 | Clear the paths | Everyone |
+| 22 | Repair the fence | Morning group |
+| 23 | Sow carrots and radishes | Evening group |
+| 24 | Clean the water butts | Everyone |
+| 25 | Plant potatoes | Morning group |
+| 26 | Mow the meadow | Evening group |
+| 27 | Thin the seedlings | Everyone |
+| 28 | Stake the tomatoes | Morning group |
+| 29 | Check for slugs | Evening group |
+| 30 | Pick the first beans | Everyone |
+{before=10}The end of the table.

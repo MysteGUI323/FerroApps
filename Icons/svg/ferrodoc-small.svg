@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- For 16 and 20 px: edges sit on multiples of 8, so they land on whole pixels at 16. -->
+  <rect width="128" height="128" rx="28" fill="#E87828"/>
+  <path fill="#fff" fill-rule="evenodd" d="M24 16H104V112H24zM48 24H80V72H72V56H56V72H48zM56 32H72V48H56zM40 80H88V88H40zM40 96H88V104H40z"/>
+</svg>

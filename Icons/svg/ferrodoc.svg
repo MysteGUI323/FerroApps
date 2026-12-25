@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#E87828"/>
+  <!-- page with a capital A above two lines of text; Ferronote's page has a cut corner and only lines -->
+  <path fill="#fff" fill-rule="evenodd" d="M34 19H94a4 4 0 0 1 4 4V105a4 4 0 0 1-4 4H34a4 4 0 0 1-4-4V23a4 4 0 0 1 4-4z
+    M58 30H70L84 70H74L71.2 62H56.8L54 70H44zM64 41L59.6 54H68.4zM42 78H86V86H42zM42 92H86V100H42z"/>
+</svg>
