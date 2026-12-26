@@ -34,3 +34,5 @@ cargo build --release
 
 The program ends up in `target\release\`. The Android app builds with Android Studio
 (see [Ferrokey/android/README.md](Ferrokey/android/README.md)).
+
+`build-release.ps1` builds the Windows files for the Releases page into `dist\`, without your PC's folder paths in them.
