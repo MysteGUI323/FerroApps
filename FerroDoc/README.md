@@ -4,7 +4,7 @@ A lightweight word processor for Word documents, written in Rust (eframe/egui). 
 
 ## Run it
 
-Double-click `FerroDoc.exe`, or open a file with it: `FerroDoc.exe letter.docx` (this also works with "Open with" in Explorer, and you can drag a file onto the window).
+Download `FerroDoc.exe` from the [Releases page](../../../releases) of the FerroApps repo. Double-click it, or open a file with it: `FerroDoc.exe letter.docx` (this also works with "Open with" in Explorer, and you can drag a file onto the window).
 
 ## Build it yourself
 
