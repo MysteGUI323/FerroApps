@@ -99,41 +99,43 @@ pub fn nv12_to_bgra(src: Nv12, out: &mut Frame) -> bool {
     true
 }
 
+/// The top half of a product, which the CPU does for many pixels at once.
+#[inline(always)]
+fn times(a: i16, b: i16) -> i16 {
+    ((a as i32 * b as i32) >> 16) as i16
+}
+
 wide! {
-/// The conversion itself; `nv12_to_bgra` has checked the sizes.
+/// The conversion itself; `nv12_to_bgra` has checked the sizes. Everything
+/// fits 16 bits, in 1/64ths of a level, so 16 pixels go at once.
 fn from_nv12(src: Nv12, out: &mut Frame) {
     let w = out.width as usize;
-    // BT.709's weights, in 1/65536ths, stretched from 16-235 to 0-255.
-    const Y: i32 = 76309;
-    const R_V: i32 = 117489;
-    const G_U: i32 = 13975;
-    const G_V: i32 = 34925;
-    const B_U: i32 = 138438;
-    const HALF: i32 = 1 << 15;
+    // BT.709's weights, stretched from 16-235 to 0-255, for inputs already
+    // multiplied by 256. Blue's is halved to fit, and doubled after.
+    const Y: u32 = 19077;
+    const BLACK: i16 = 1192 - 32; // level 16, less half a level for rounding
+    const R_V: i16 = 29372;
+    const G_U: i16 = 3494;
+    const G_V: i16 = 8731;
+    const HALF_B_U: i16 = 17305;
 
     // What colour adds to each pixel of a row; two rows share it.
-    let mut add = [vec![0i32; w], vec![0i32; w], vec![0i32; w]];
+    let mut add = vec![[0i16; 3]; w.next_multiple_of(2)];
     let rows = out.data.as_chunks_mut::<4>().0.chunks_exact_mut(w);
     for (y, row) in rows.enumerate() {
-        let [add_b, add_g, add_r] = &mut add;
         if y % 2 == 0 {
             let uv = src.chroma[y / 2 * src.pitch..].as_chunks::<2>().0;
-            let pairs = add_b
-                .chunks_mut(2)
-                .zip(add_g.chunks_mut(2))
-                .zip(add_r.chunks_mut(2));
-            for (((b, g), r), &[u, v]) in pairs.zip(uv) {
-                let (u, v) = (u as i32 - 128, v as i32 - 128);
-                b.fill(B_U * u + HALF);
-                g.fill(HALF - G_U * u - G_V * v);
-                r.fill(R_V * v + HALF);
+            for (pair, &[u, v]) in add.as_chunks_mut::<2>().0.iter_mut().zip(uv) {
+                let u = ((u ^ 0x80) as i8 as i16) << 8;
+                let v = ((v ^ 0x80) as i8 as i16) << 8;
+                let g = -times(u, G_U) - times(v, G_V);
+                *pair = [[times(u, HALF_B_U) * 2, g, times(v, R_V)]; 2];
             }
         }
         let luma = &src.luma[y * src.pitch..][..w];
-        let adds = add_b.iter().zip(add_g.iter()).zip(add_r.iter());
-        for ((d, &l), ((&b, &g), &r)) in row.iter_mut().zip(luma).zip(adds) {
-            let l = (l as i32 - 16) * Y;
-            let level = |c: i32| ((l + c) >> 16).clamp(0, 255) as u8;
+        for ((d, &l), &[b, g, r]) in row.iter_mut().zip(luma).zip(&add) {
+            let l = ((((l as u32) << 8) * Y) >> 16) as i16 - BLACK;
+            let level = |c: i16| (l.saturating_add(c) >> 6).clamp(0, 255) as u8;
             *d = [level(b), level(g), level(r), 255];
         }
     }
@@ -157,6 +159,36 @@ mod tests {
         let mut dst = vec![0u8; nv12_len(f.width, f.height)];
         bgra_to_nv12(f, &mut dst);
         dst
+    }
+
+    #[test]
+    fn camera_colours_are_within_a_level_of_exact() {
+        for u in (0..=255).step_by(5) {
+            for v in (0..=255).step_by(5) {
+                let luma: Vec<u8> = (0..=255).chain(0..=255).collect();
+                let chroma = [u as u8, v as u8].repeat(128);
+                let mut out = Frame::new(256, 2);
+                let src = Nv12 {
+                    luma: &luma,
+                    chroma: &chroma,
+                    pitch: 256,
+                };
+                assert!(nv12_to_bgra(src, &mut out));
+                let (u, v) = (u as f64 - 128.0, v as f64 - 128.0);
+                for (l, px) in out.data.as_chunks::<4>().0.iter().take(256).enumerate() {
+                    let l = (l as f64 - 16.0) * 1.164_384;
+                    let exact = [
+                        l + 2.112_402 * u,
+                        l - 0.213_249 * u - 0.532_909 * v,
+                        l + 1.792_741 * v,
+                    ];
+                    for (got, want) in px.iter().zip(exact) {
+                        let off = (*got as f64 - want.round().clamp(0.0, 255.0)).abs();
+                        assert!(off <= 1.0, "{px:?}, exactly {exact:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

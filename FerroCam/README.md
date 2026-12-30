@@ -10,8 +10,12 @@ gives that same picture to other apps (Discord and so on) as a camera called **F
   lifts shadows and restores contrast. Both are on by default; untick either one
 - Three saved views for your favourite framings, plus brightness and contrast
 - Changes apply live, even mid-call
+- The picture fits any window size. Hide the settings with the button at the bottom right, or press P;
+  the arrow keys move a zoomed picture
 - Take photos (PNG, saved to `Pictures\FerroCam`) and record video (MP4, saved to `Videos\FerroCam`)
 - Lives in the tray when you close the window; can start with Windows
+- **Quit when idle** closes it after 15 minutes to 2 hours of not being used. Off by default; once
+  it has quit, open FerroCam again before a call
 - No network access, no telemetry. Faces are found by Windows' own detector, on your PC;
   nothing about them is stored
 

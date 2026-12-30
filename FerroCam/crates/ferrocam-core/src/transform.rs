@@ -40,6 +40,16 @@ impl Rotation {
         }
     }
 
+    /// A quarter turn further clockwise.
+    pub fn right(self) -> Rotation {
+        Rotation::from_degrees((self.degrees() as i64 + 90) % 360)
+    }
+
+    /// A quarter turn further anticlockwise.
+    pub fn left(self) -> Rotation {
+        Rotation::from_degrees((self.degrees() as i64 + 270) % 360)
+    }
+
     fn swaps_axes(self) -> bool {
         matches!(self, Rotation::R90 | Rotation::R270)
     }
@@ -447,6 +457,16 @@ mod tests {
     }
 
     const SIZE: (u32, u32) = (160, 90);
+
+    #[test]
+    fn quarter_turns_go_all_the_way_round() {
+        let mut r = Rotation::R0;
+        for want in [90, 180, 270, 0] {
+            assert_eq!(r.right().left(), r);
+            r = r.right();
+            assert_eq!(r.degrees(), want);
+        }
+    }
 
     #[test]
     fn dragging_moves_the_picture_with_the_cursor() {

@@ -50,6 +50,10 @@ pub struct Settings {
     pub clean_up: bool,
     /// Lift shadows and restore contrast.
     pub auto_light: bool,
+    /// Show the settings beside the picture.
+    pub show_panel: bool,
+    /// Quit after this many minutes of not being used; 0 is never.
+    pub quit_after_minutes: u32,
     pub views: Views,
 }
 
@@ -65,6 +69,8 @@ impl Default for Settings {
             tone: Tone::default(),
             clean_up: true,
             auto_light: true,
+            show_panel: true,
+            quit_after_minutes: 0,
             views: Views::default(),
         }
     }
@@ -192,6 +198,8 @@ mod tests {
             },
             clean_up: false,
             auto_light: false,
+            show_panel: false,
+            quit_after_minutes: 30,
             views: Views {
                 two: Some(SavedView {
                     shot: Shot::Wide,
@@ -217,6 +225,11 @@ mod tests {
         assert_eq!((s.orientation.zoom, s.preview_mirror), (2.0, true));
         assert!(!s.follow_face, "following is off until asked for");
         assert!(s.clean_up && s.auto_light, "the better picture is on");
+        assert!(s.show_panel, "the settings show");
+        assert_eq!(
+            s.quit_after_minutes, 0,
+            "it stays open until told otherwise"
+        );
         assert_eq!(s.views, Views::default());
     }
 

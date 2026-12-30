@@ -5,13 +5,18 @@
 mod capture;
 mod face;
 mod follow;
+mod idle;
 mod install;
+mod layout;
 mod photo;
 mod pipeline;
+mod preview;
 mod recorder;
+mod theme;
 mod tray;
 mod ui;
 mod vcam_link;
+mod widgets;
 mod window;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +105,8 @@ fn main() {
             let options = eframe::NativeOptions {
                 viewport: eframe::egui::ViewportBuilder::default()
                     .with_title("FerroCam")
-                    .with_inner_size([1100.0, 680.0])
+                    .with_inner_size([1120.0, 590.0])
+                    .with_min_inner_size(layout::SMALLEST)
                     .with_visible(mode == Mode::Run)
                     .with_icon(app_icon()),
                 ..Default::default()
