@@ -1,6 +1,7 @@
 //! A saved login and the vault's contents.
 
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -9,6 +10,49 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Default auto-type sequence, same idea as KeePass.
 pub const DEFAULT_SEQUENCE: &str = "{USERNAME}{TAB}{PASSWORD}{ENTER}";
+
+/// Fields a newer version wrote; kept so saving here doesn't lose them.
+/// They may be secrets, so they're wiped on drop and never printed.
+///
+/// A type of its own so the structs holding it need no `Drop`, which would rule out `..Default::default()`.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Extra(Map<String, Value>);
+
+impl Deref for Extra {
+    type Target = Map<String, Value>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Extra {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for Extra {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl Drop for Extra {
+    fn drop(&mut self) {
+        self.0.values_mut().for_each(wipe);
+    }
+}
+
+/// Wipe every string inside a JSON value.
+fn wipe(v: &mut Value) {
+    match v {
+        Value::String(s) => s.zeroize(),
+        Value::Array(a) => a.iter_mut().for_each(wipe),
+        Value::Object(o) => o.values_mut().for_each(wipe),
+        _ => {}
+    }
+}
 
 /// A rule that ties an entry to a program/window.
 /// Every field that is set must match. An entry matches if ANY of its rules match.
@@ -21,6 +65,8 @@ pub struct MatchRule {
     /// Prefix with "re:" for a regex, e.g. "re:^Steam Login$".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 impl fmt::Display for MatchRule {
@@ -68,9 +114,8 @@ pub struct Entry {
     pub created: i64,
     #[serde(default)]
     pub modified: i64,
-    /// Fields a newer version wrote; kept so saving here doesn't lose them.
     #[serde(flatten)]
-    pub extra: Map<String, Value>,
+    pub extra: Extra,
 }
 
 /// Only what's safe in a log: everything else may be secret.
@@ -97,7 +142,7 @@ impl Entry {
             source: None,
             created: now,
             modified: now,
-            extra: Map::new(),
+            extra: Extra::default(),
         }
     }
 
@@ -138,9 +183,8 @@ pub struct VaultData {
     /// phone copy saved before the password change. Only readable with the current password.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) old_keys: Vec<Zeroizing<String>>,
-    /// Fields a newer version wrote; kept so saving here doesn't lose them.
     #[serde(flatten)]
-    pub extra: Map<String, Value>,
+    pub extra: Extra,
 }
 
 /// Leaves out `old_keys` and `extra`, which may hold secrets.
@@ -153,10 +197,12 @@ impl fmt::Debug for VaultData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Deleted {
     pub id: Uuid,
     pub time: i64,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 impl VaultData {
@@ -166,7 +212,7 @@ impl VaultData {
         let Some(i) = self.entries.iter().position(|e| e.id == id) else { return false };
         let time = now.max(self.entries[i].modified);
         self.entries.remove(i);
-        self.deleted.push(Deleted { id, time });
+        self.deleted.push(Deleted { id, time, ..Default::default() });
         true
     }
 
@@ -242,7 +288,7 @@ mod tests {
 
     #[test]
     fn match_rule_display() {
-        let r = MatchRule { exe: Some("a.exe".into()), title: Some("Login".into()) };
+        let r = MatchRule { exe: Some("a.exe".into()), title: Some("Login".into()), ..Default::default() };
         assert_eq!(r.to_string(), "exe = a.exe AND title ~ Login");
         assert_eq!(MatchRule::default().to_string(), "");
     }
@@ -273,13 +319,22 @@ mod tests {
         assert!(d.get(a).is_none() && !d.remove(a, 200));
         // A clock set back must not make the deletion older than the last edit.
         assert!(d.remove(b, 50));
-        assert_eq!(d.deleted, vec![Deleted { id: a, time: 200 }, Deleted { id: b, time: 100 }]);
+        assert_eq!(
+            d.deleted,
+            vec![
+                Deleted { id: a, time: 200, ..Default::default() },
+                Deleted { id: b, time: 100, ..Default::default() }
+            ]
+        );
     }
 
     #[test]
     fn same_contents_ignores_order() {
         let mut a = VaultData { entries: vec![Entry::new("A", 1), Entry::new("B", 1)], ..Default::default() };
-        a.deleted = vec![Deleted { id: Uuid::new_v4(), time: 1 }, Deleted { id: Uuid::new_v4(), time: 2 }];
+        a.deleted = vec![
+            Deleted { id: Uuid::new_v4(), time: 1, ..Default::default() },
+            Deleted { id: Uuid::new_v4(), time: 2, ..Default::default() },
+        ];
         let mut b = a.clone();
         b.entries.reverse();
         b.deleted.reverse();
@@ -292,5 +347,27 @@ mod tests {
         let mut c = a.clone();
         c.extra.insert("theme".into(), 7.into());
         assert!(!a.same_contents(&c));
+    }
+
+    #[test]
+    fn unknown_fields_in_rules_and_deletions_survive() {
+        let json = r#"{"entries":[{"id":"11111111-2222-4333-8444-555555555555","title":"A","username":"","email":"","password":"","urls":[],"notes":"","totp":"","group":"","rules":[{"exe":"a.exe","class":"zebra"}],"sequence":null,"source":null,"created":0,"modified":0}],"deleted":[{"id":"11111111-2222-4333-8444-555555555555","time":5,"why":"giraffe"}]}"#;
+        let d: VaultData = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&d).unwrap(), json);
+        let s = format!("{d:?} {:?} {:?}", d.entries[0].rules, d.deleted);
+        assert!(!s.contains("zebra") && !s.contains("giraffe"), "{s}");
+        // A rule with something extra is not the same rule without it.
+        let plain = MatchRule { exe: Some("a.exe".into()), ..Default::default() };
+        assert_ne!(d.entries[0].rules[0], plain);
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"exe":"a.exe"}"#);
+        let gone = Deleted { time: 5, ..Default::default() };
+        assert_eq!(serde_json::to_string(&gone).unwrap(), r#"{"id":"00000000-0000-0000-0000-000000000000","time":5}"#);
+    }
+
+    #[test]
+    fn wiping_reaches_nested_strings() {
+        let mut v = serde_json::json!({"a": "x", "b": ["y", {"c": "z"}], "n": 1});
+        wipe(&mut v);
+        assert_eq!(v, serde_json::json!({"a": "", "b": ["", {"c": ""}], "n": 1}));
     }
 }

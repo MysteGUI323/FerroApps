@@ -32,7 +32,7 @@ pub enum KeyName {
     Escape,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Token {
     Text(String),
     Field(Field),
@@ -40,6 +40,19 @@ pub enum Token {
     /// Select all + delete, to clear a pre-filled field.
     ClearField,
     Delay(u64),
+}
+
+/// The plain text may be something secret, so it isn't shown.
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Token::Text(_) => f.write_str("Text(..)"),
+            Token::Field(x) => write!(f, "Field({x:?})"),
+            Token::Key(k) => write!(f, "Key({k:?})"),
+            Token::ClearField => f.write_str("ClearField"),
+            Token::Delay(ms) => write!(f, "Delay({ms})"),
+        }
+    }
 }
 
 pub enum Action {
@@ -61,17 +74,36 @@ impl fmt::Debug for Action {
     }
 }
 
-/// The messages don't quote the whole sequence: its plain text may be something secret.
+/// The messages don't quote the sequence: its plain text may be something secret.
+/// A name in braces is kept only if it looks like a mistyped placeholder.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum SequenceError {
     #[error("unclosed '{{' in sequence")]
     Unclosed,
-    #[error("bad delay '{{{0}}}' (use e.g. {{DELAY 250}}, max 10000)")]
-    BadDelay(String),
-    #[error("unknown placeholder '{{{0}}}'")]
-    Unknown(String),
+    #[error("bad delay{} (use e.g. {{DELAY 250}}, max 10000)", quoted(.0))]
+    BadDelay(Option<String>),
+    #[error("unknown placeholder{}", quoted(.0))]
+    Unknown(Option<String>),
     #[error(transparent)]
     Totp(#[from] TotpError),
+}
+
+fn quoted(name: &Option<String>) -> String {
+    name.as_ref().map(|n| format!(" '{{{n}}}'")).unwrap_or_default()
+}
+
+/// The name, if it's short and only letters, underscores and spaces, plus the number after DELAY.
+fn showable(name: &str) -> Option<String> {
+    let trimmed = name.trim_start();
+    let rest = match trimmed.get(..5) {
+        Some(d) if d.eq_ignore_ascii_case("DELAY") => &trimmed[5..],
+        _ => "",
+    };
+    let digits_from = name.len() - rest.len();
+    let ok = |(i, c): (usize, char)| {
+        c.is_ascii_alphabetic() || c == '_' || c == ' ' || (c.is_ascii_digit() && !rest.is_empty() && i >= digits_from)
+    };
+    (name.len() <= 20 && name.char_indices().all(ok)).then(|| name.to_string())
 }
 
 pub fn parse(seq: &str) -> Result<Vec<Token>, SequenceError> {
@@ -117,10 +149,10 @@ pub fn parse(seq: &str) -> Result<Vec<Token>, SequenceError> {
                 if let Some(ms) = other.strip_prefix("DELAY") {
                     match ms.trim().parse::<u64>() {
                         Ok(ms) if ms <= 10_000 => Token::Delay(ms),
-                        _ => return Err(SequenceError::BadDelay(name)),
+                        _ => return Err(SequenceError::BadDelay(showable(&name))),
                     }
                 } else {
-                    return Err(SequenceError::Unknown(name));
+                    return Err(SequenceError::Unknown(showable(&name)));
                 }
             }
         };
@@ -232,5 +264,33 @@ mod tests {
         assert!(!format!("{:?}", plan(&e, 0).unwrap()).contains("s3cret"));
         let err = parse("hunter2{TAB").unwrap_err();
         assert!(!err.to_string().contains("hunter2") && !format!("{err:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn debug_hides_literal_text() {
+        let t = parse("hunter2{TAB}").unwrap();
+        assert_eq!(format!("{t:?}"), "[Text(..), Key(Tab)]");
+    }
+
+    #[test]
+    fn errors_name_only_what_looks_like_a_placeholder() {
+        let msg = |s: &str| {
+            let e = parse(s).unwrap_err();
+            (e.to_string(), format!("{e:?}"))
+        };
+        assert_eq!(msg("{USERNME}").0, "unknown placeholder '{USERNME}'");
+        assert_eq!(msg("{user name_x}").0, "unknown placeholder '{user name_x}'");
+        assert_eq!(msg("{DELAY 20000}").0, "bad delay '{DELAY 20000}' (use e.g. {DELAY 250}, max 10000)");
+        assert!(msg("{abcdefghijklmnopqrst}").0.contains("abcdefghij"));
+        for s in ["{hunter2}", "{p@ss}", "{abcdefghijklmnopqrstu}", "{pässword}"] {
+            let (shown, debug) = msg(s);
+            assert_eq!(shown, "unknown placeholder");
+            assert!(!debug.contains(&s[1..4]), "{debug}");
+        }
+        for s in ["{DELAY s3cr-t}", "{DELAY 123456789012345}"] {
+            let (shown, debug) = msg(s);
+            assert_eq!(shown, "bad delay (use e.g. {DELAY 250}, max 10000)");
+            assert!(!debug.contains("s3cr") && !debug.contains("12345"), "{debug}");
+        }
     }
 }

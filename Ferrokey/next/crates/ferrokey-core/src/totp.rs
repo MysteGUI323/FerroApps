@@ -1,6 +1,7 @@
 //! 2FA codes (RFC 6238).
 
 use totp_rs::{Algorithm, Secret, TOTP};
+use zeroize::Zeroizing;
 
 /// The messages never carry the input or the library's error, which can quote the secret.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -29,8 +30,12 @@ pub fn code_at(spec: &str, unix: i64) -> Result<String, TotpError> {
         }
         TOTP::from_url_unchecked(spec).map_err(|_| TotpError::BadUri)?
     } else {
-        let bytes =
-            Secret::Encoded(spec.replace(' ', "").to_uppercase()).to_bytes().map_err(|_| TotpError::BadSecret)?;
+        // Built in one buffer, big enough never to move and leave a copy behind.
+        let mut encoded = Zeroizing::new(String::with_capacity(spec.len() * 3));
+        encoded.extend(spec.chars().filter(|&c| c != ' ').flat_map(char::to_uppercase));
+        // `Secret` takes the buffer itself and wipes it on drop.
+        let secret = Secret::Encoded(std::mem::take(&mut *encoded));
+        let bytes = secret.to_bytes().map_err(|_| TotpError::BadSecret)?;
         TOTP::new_unchecked(Algorithm::SHA1, 6, 1, 30, bytes, None, String::new())
     };
     // The unchecked URI parser lets through values that would crash the code maths.
