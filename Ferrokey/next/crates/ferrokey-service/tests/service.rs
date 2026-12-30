@@ -206,7 +206,7 @@ fn command_line_never_unlocks_the_tray() {
 #[test]
 fn who_may_do_what() {
     type Make = fn(Uuid) -> Request;
-    let requests: [(&str, Make); 13] = [
+    let requests: [(&str, Make); 14] = [
         ("Status", |_| Request::Status),
         ("Create", |_| create(PW)),
         ("Auth", |_| auth(PW)),
@@ -219,12 +219,13 @@ fn who_may_do_what() {
         ("Import", |_| Request::Import { file: "relative.csv".into(), include_trash: false }),
         ("MatchWindow", |_| Request::MatchWindow { exe_path: "a.exe".into(), title: "A".into() }),
         ("ChangePassword", |_| change_password(OTHER_PW)),
-        ("Auth, wrong", |_| auth("wrong")),
+        ("Auth, wrong password", |_| auth("wrong")),
+        ("Unlock, wrong password", |_| unlock("wrong")),
     ];
     use Code::*;
     const OK: Option<Code> = None;
     // Window locked, window unlocked, command line without Auth, with it; then without a vault: window, command line.
-    let expected: [[Option<Code>; 6]; 13] = [
+    let expected: [[Option<Code>; 6]; 14] = [
         [OK, OK, OK, OK, OK, OK],
         [Some(Invalid), Some(Invalid), Some(Invalid), Some(Invalid), OK, OK],
         [Some(NotAllowed), Some(NotAllowed), OK, OK, Some(NotAllowed), Some(NoVault)],
@@ -238,6 +239,7 @@ fn who_may_do_what() {
         [Some(Locked), OK, Some(NotAllowed), OK, Some(Locked), Some(NotAllowed)],
         [Some(Locked), OK, Some(NotAllowed), OK, Some(Locked), Some(NotAllowed)],
         [Some(NotAllowed), Some(NotAllowed), Some(WrongPassword), Some(WrongPassword), Some(NotAllowed), Some(NoVault)],
+        [Some(WrongPassword), Some(WrongPassword), Some(NotAllowed), Some(NotAllowed), Some(NoVault), Some(NotAllowed)],
     ];
     let now = Instant::now();
     for ((name, request), row) in requests.iter().zip(expected) {
@@ -435,6 +437,28 @@ fn locks_when_idle() {
 }
 
 #[test]
+fn an_idle_command_line_loses_its_access() {
+    let (dir, _, _) = service_with("A");
+    let mut s = with_settings(&dir, serde_json::json!({"lock_minutes": 1}));
+    let now = Instant::now();
+    let after = |secs| now + Duration::from_secs(secs);
+    let (a, b) = (cli(&mut s, now), cli(&mut s, now));
+    // Each has its own time, and asking for the status doesn't count.
+    s.handle(a, list(""), after(50)).unwrap();
+    s.handle(b, Request::Status, after(50)).unwrap();
+    s.tick(after(61));
+    s.handle(a, list(""), after(61)).unwrap();
+    refused(s.handle(b, list(""), after(61)), Code::NotAllowed);
+    // Also before the next tick, and whatever the user does at the window.
+    let w = window(&mut s, after(100));
+    refused(s.handle(a, list(""), after(122)), Code::NotAllowed);
+    assert!(s.unlocked());
+    s.handle(w, list(""), after(122)).unwrap();
+    s.handle(a, auth(PW), after(122)).unwrap();
+    s.handle(a, list(""), after(122)).unwrap();
+}
+
+#[test]
 fn a_huge_idle_time_is_no_problem() {
     let (dir, _, _) = service_with("A");
     let mut s = with_settings(&dir, serde_json::json!({"lock_minutes": u64::MAX}));
@@ -468,7 +492,7 @@ fn lists_hold_no_secrets() {
         // From a newer version: nobody here knows whether it's secret.
         rule.extra.insert("later".into(), "zebra".into());
         d.entries[0].rules = vec![rule];
-        d.entries[0].urls = vec!["https://a.example".into(), "https://b.example".into()];
+        d.entries[0].urls = vec!["https://bob:zebra@a.example/x?y=@z".into(), "https://b.example".into()];
         d.entries[0].email = "alice@example.com".into();
         d.entries[0].group = "Work".into();
     });
@@ -480,7 +504,22 @@ fn lists_hold_no_secrets() {
     let all = summaries(r);
     let a = &all[0];
     assert_eq!((a.id, a.title.as_str(), a.login_name.as_str(), a.group.as_str()), (id, "A", "alice", "Work"));
-    assert_eq!((a.url.as_str(), &a.rules, a.has_totp), ("https://a.example", &vec![exe_rule("a.exe")], true));
+    assert_eq!((a.url.as_str(), &a.rules, a.has_totp), ("https://a.example/x?y=@z", &vec![exe_rule("a.exe")], true));
+    // Finding it by its password would give that away too.
+    assert_eq!(titles(s.handle(c, list("zebra"), now)), [""; 0]);
+
+    for (saved, shown) in [
+        ("https://me@a.example:8080", "https://a.example:8080"),
+        ("bob:zebra@a.example/x", "a.example/x"),
+        ("https://bob:ze@bra@a.example", "https://a.example"),
+        ("https://a.example/@bob", "https://a.example/@bob"),
+        ("https://a.example?to=me@b.example", "https://a.example?to=me@b.example"),
+        ("https://a.example#@", "https://a.example#@"),
+        ("a.example", "a.example"),
+    ] {
+        outside(&dir, |d| d.entries[0].urls = vec![saved.into()]);
+        assert_eq!(summaries(s.handle(c, list(""), now))[0].url, shown);
+    }
 }
 
 #[test]
@@ -678,6 +717,85 @@ fn a_missing_file_keeps_what_is_open() {
 }
 
 #[test]
+fn an_older_vault_put_back_is_announced_once() {
+    let requests: [fn() -> Request; 4] = [|| list(""), || add("C"), || auth(PW), || change_password(OTHER_PW)];
+    let now = Instant::now();
+    for request in requests {
+        let (dir, mut s, _) = service_with("A");
+        let c = cli(&mut s, now);
+        s.handle(c, add("B"), now).unwrap();
+        s.handle(c, add("newest"), now).unwrap();
+        fs::remove_file(vault(&dir)).unwrap();
+        let m = refused(s.handle(c, list(""), now), Code::Failed);
+        assert!(m.contains("Recycle Bin") && m.contains("most recent change"), "{m}");
+
+        // The backup lacks the last save.
+        let old = fs::read(dir.path().join("vault.bak")).unwrap();
+        fs::write(vault(&dir), &old).unwrap();
+        let m = refused(s.handle(c, request(), now), Code::ChangedOutside);
+        assert!(m.contains("isn't the version") && m.contains("check"), "{m}");
+        assert_eq!(fs::read(vault(&dir)).unwrap(), old);
+        // From here on another program's change is just that.
+        outside(&dir, |d| d.entries.push(Entry::new("C", 1)));
+        assert_eq!(titles(s.handle(c, list(""), now)), ["A", "B", "C"]);
+        s.handle(c, add("D"), now).unwrap();
+        assert_eq!(titles(s.handle(c, list(""), now)), ["A", "B", "C", "D"]);
+    }
+}
+
+#[test]
+fn a_missing_vault_seen_by_status_counts_too_and_the_same_one_back_is_no_news() {
+    let (dir, mut s, _) = service_with("A");
+    let now = Instant::now();
+    let w = window(&mut s, now);
+    s.handle(w, add("B"), now).unwrap();
+    let raw = fs::read(vault(&dir)).unwrap();
+    let gone = |s: &mut Service| {
+        fs::remove_file(vault(&dir)).unwrap();
+        assert_eq!(status(s.handle(w, Request::Status, now)), (false, false));
+    };
+    for request in [list(""), add("C")] {
+        gone(&mut s);
+        fs::write(vault(&dir), &raw).unwrap();
+        s.handle(w, request, now).unwrap();
+        // It's over: this is an ordinary change by another program again.
+        fs::write(vault(&dir), &raw).unwrap();
+        assert_eq!(titles(s.handle(w, list(""), now)), ["A", "B"]);
+    }
+    s.handle(w, add("C"), now).unwrap();
+    gone(&mut s);
+    fs::write(vault(&dir), &raw).unwrap();
+    refused(s.handle(w, list(""), now), Code::ChangedOutside);
+    // Locking ends it as well.
+    gone(&mut s);
+    s.lock();
+    fs::write(vault(&dir), &raw).unwrap();
+    s.handle(w, unlock(PW), now).unwrap();
+    outside(&dir, |d| d.entries.push(Entry::new("D", 1)));
+    assert_eq!(titles(s.handle(w, list(""), now)), ["A", "B", "D"]);
+}
+
+#[test]
+fn an_open_vault_is_never_reported_as_lost_settings() {
+    // Restarting, as that message advises, would throw away the last copy.
+    let (dir, _, _) = service_with("A");
+    fs::write(dir.path().join("config.json"), "damaged").unwrap();
+    let mut s = Service::with_kdf(dir.path().into(), Config::load(dir.path()), FAST);
+    let now = Instant::now();
+    let (w, c) = (window(&mut s, now), cli(&mut s, now));
+    let raw = fs::read(vault(&dir)).unwrap();
+    fs::remove_file(vault(&dir)).unwrap();
+    assert!(matches!(s.handle(w, Request::Status, now).unwrap(),
+        Reply::Status { exists: false, locked: false, vault: v } if v == vault(&dir)));
+    for (who, r, code) in [(w, create(PW), Code::Invalid), (w, unlock(PW), Code::Failed), (c, auth(PW), Code::Failed)] {
+        let m = refused(s.handle(who, r, now), code);
+        assert!(m.contains("vault.fkv is gone") && !m.contains("Restart"), "{m}");
+    }
+    fs::write(vault(&dir), raw).unwrap();
+    assert_eq!(titles(s.handle(w, list(""), now)), ["A"]);
+}
+
+#[test]
 fn a_file_held_for_a_moment_is_read_from_memory() {
     let (dir, mut s, id) = service_with("A");
     let now = Instant::now();
@@ -729,6 +847,22 @@ fn an_import_that_cant_be_read_says_why() {
         |file: PathBuf, code| refused(s.handle(c, Request::Import { file, include_trash: true }, now), code);
     for relative in ["export.csv", r"\export.csv", r"C:export.csv", ""] {
         assert!(import(relative.into(), Code::Invalid).contains("full path"));
+    }
+    // Reading one of these may never end.
+    for device in [
+        r"\\.\pipe\ferrokey-none",
+        r"//./pipe/ferrokey-none",
+        r"\\?\pipe\ferrokey-none",
+        r"//?/pipe/ferrokey-none",
+        r"\\.\C:\export.csv",
+        r"\\?\GLOBALROOT\Device\NamedPipe\ferrokey-none",
+        r"\\localhost\pipe\ferrokey-none",
+        r"\\localhost\PIPE\ferrokey-none",
+        r"\\localhost\ipc$\ferrokey-none",
+        r"\\?\UNC\localhost\pipe\ferrokey-none",
+        r"\\.\CON",
+    ] {
+        assert!(import(device.into(), Code::Invalid).contains("drive or a network share"), "{device}");
     }
     assert!(import(dir.path().join("none.csv"), Code::Failed).contains("none.csv"));
     import(dir.path().into(), Code::Failed);

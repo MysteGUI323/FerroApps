@@ -63,6 +63,10 @@ impl Store {
         Ok(Self { path: path.into(), vault: OpenVault::open(&raw, password)?, hash: hash(&raw) })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn data(&self) -> &VaultData {
         &self.vault.data
     }

@@ -8,16 +8,20 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::proto::{Code, Envelope, Failure, MAX_LINE, Request, Response, read_line, to_line};
-use crate::service::{ClientId, Role, Service};
+use ferrokey_core::import::ImportReport;
+
+use crate::proto::{Code, Envelope, Failure, MAX_LINE, Reply, Request, Response, read_line, to_line};
+use crate::service::{ClientId, Role, Service, read_export};
 
 const TICK: Duration = Duration::from_secs(1);
 
-#[allow(clippy::large_enum_variant)] // few wait at a time
+/// Something to do on the service's thread, so it must never wait for a client, a pipe or a slow drive.
+type Job = Box<dyn FnOnce(&mut Service) -> Response + Send>;
+
 enum Message {
     Connect(Role, Sender<ClientId>),
     Disconnect(ClientId),
-    Ask(ClientId, Request, Sender<Response>),
+    Ask(Job, Sender<Response>),
     Lock,
     #[cfg(test)]
     With(Box<dyn FnOnce(&mut Service) + Send>),
@@ -53,8 +57,8 @@ fn run(mut service: Service, messages: Receiver<Message>, unlocked: &AtomicBool)
             Ok(Message::Disconnect(c)) => {
                 guarded(&mut service, |s| s.disconnect(c));
             }
-            Ok(Message::Ask(c, req, reply)) => {
-                let response = guarded(&mut service, |s| s.handle(c, req, Instant::now()));
+            Ok(Message::Ask(job, reply)) => {
+                let response = guarded(&mut service, job);
                 answer = Some((reply, response.unwrap_or_else(|| Err(crashed()))));
             }
             Ok(Message::Lock) => service.lock(),
@@ -98,7 +102,7 @@ impl Handle {
         loop {
             let (id, body, last) = match read_line(&mut r, MAX_LINE) {
                 Ok(Some(line)) => match serde_json::from_slice::<Envelope<Request>>(&line) {
-                    Ok(request) => (request.id, connection.ask(request.body), false),
+                    Ok(request) => (request.id, connection.answer(request.body), false),
                     // Its own message could quote a password.
                     Err(_) => (0, invalid("this isn't a request Ferrokey understands"), false),
                 },
@@ -142,9 +146,30 @@ impl<'a> Connection<'a> {
         Some(Self { handle, id: answer.recv().ok()? })
     }
 
-    fn ask(&self, req: Request) -> Response {
+    fn answer(&self, req: Request) -> Response {
+        let c = self.id;
+        match req {
+            Request::Import { file, include_trash } => self.import(|| read_export(&file, include_trash)),
+            req => self.ask(move |s| s.handle(c, req, Instant::now())),
+        }
+    }
+
+    /// `read` runs here, on the connection's own thread: a drive that doesn't answer keeps only this client waiting,
+    /// and Ferrokey can be locked meanwhile.
+    fn import(&self, read: impl FnOnce() -> Result<ImportReport, Failure>) -> Response {
+        let c = self.id;
+        self.ask(move |s| s.permit(c, Instant::now()).map(|()| Reply::Ok))?;
+        // Nothing was changed yet, so a panic is only this client's trouble.
+        let export = catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| {
+            let message = "something went wrong while reading the export, so nothing was imported".into();
+            Err(Failure { code: Code::Failed, message })
+        })?;
+        self.ask(move |s| s.merge(c, export, Instant::now()))
+    }
+
+    fn ask(&self, job: impl FnOnce(&mut Service) -> Response + Send + 'static) -> Response {
         let (reply, answer) = mpsc::channel();
-        let _ = self.handle.to_service.send(Message::Ask(self.id, req, reply));
+        let _ = self.handle.to_service.send(Message::Ask(Box::new(job), reply));
         answer.recv().unwrap_or_else(|_| Err(crashed()))
     }
 }
@@ -163,7 +188,6 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
-    use crate::proto::Reply;
     use crate::store::Store;
 
     const PW: &str = "a long password";
@@ -181,7 +205,7 @@ mod tests {
     }
 
     fn ask(h: &Handle, req: Request) -> Response {
-        Connection::open(h, Role::Window).unwrap().ask(req)
+        Connection::open(h, Role::Window).unwrap().answer(req)
     }
 
     /// Run `f` on the service's thread and return what it says.
@@ -204,10 +228,10 @@ mod tests {
         let cli = Connection::open(&h, Role::Cli).unwrap();
         let sign_in = || {
             unlock(&h).unwrap();
-            cli.ask(Request::Auth { password: Zeroizing::new(PW.into()) }).unwrap();
+            cli.answer(Request::Auth { password: Zeroizing::new(PW.into()) }).unwrap();
         };
         let list = || Request::List { query: String::new() };
-        let cli_is_out = || matches!(cli.ask(list()), Err(Failure { code: Code::NotAllowed, .. }));
+        let cli_is_out = || matches!(cli.answer(list()), Err(Failure { code: Code::NotAllowed, .. }));
 
         // While answering: the caller hears about it, and the next request is answered.
         sign_in();
@@ -231,6 +255,91 @@ mod tests {
         assert!(is_locked(&h) && cli_is_out());
         sign_in();
         ask(&h, list()).unwrap();
+    }
+
+    fn an_export() -> Result<ImportReport, Failure> {
+        let entries = vec![ferrokey_core::entry::Entry::new("Imported", 1)];
+        Ok(ImportReport { entries, ..Default::default() })
+    }
+
+    fn count(h: &Handle) -> usize {
+        match ask(h, Request::List { query: String::new() }).unwrap() {
+            Reply::List(all) => all.len(),
+            r => panic!("{r:?}"),
+        }
+    }
+
+    #[test]
+    fn nobody_waits_for_a_blocked_import() {
+        for role in [Role::Window, Role::Cli] {
+            let (_dir, h) = running();
+            unlock(&h).unwrap();
+            let (go, wait) = mpsc::channel::<()>();
+            let (started, has_started) = mpsc::channel();
+            let importing = thread::spawn({
+                let h = h.clone();
+                move || {
+                    let c = Connection::open(&h, role).unwrap();
+                    if role == Role::Cli {
+                        c.answer(Request::Auth { password: Zeroizing::new(PW.into()) }).unwrap();
+                    }
+                    c.import(|| {
+                        started.send(()).unwrap();
+                        wait.recv().unwrap();
+                        an_export()
+                    })
+                }
+            });
+            has_started.recv().unwrap();
+            assert_eq!(count(&h), 0);
+            // Both ways of locking: the tray's menu, and time passing.
+            if role == Role::Cli {
+                h.lock();
+            } else {
+                with(&h, |s| s.tick(Instant::now() + Duration::from_secs(3600)));
+            }
+            assert!(is_locked(&h) && !h.unlocked());
+
+            go.send(()).unwrap();
+            let expected = if role == Role::Cli { Code::NotAllowed } else { Code::Locked };
+            assert_eq!(importing.join().unwrap().unwrap_err().code, expected);
+            unlock(&h).unwrap();
+            assert_eq!(count(&h), 0);
+        }
+    }
+
+    #[test]
+    fn a_real_import_goes_that_way_too() {
+        let (dir, h) = running();
+        unlock(&h).unwrap();
+        let file = dir.path().join("export.csv");
+        std::fs::write(&file, "name,username,password\nA,u,p\n").unwrap();
+        // Stays set, because the service never gets it as an ordinary request.
+        with(&h, |s| s.panic_in = Some("handle"));
+        let r = ask(&h, Request::Import { file, include_trash: false });
+        assert!(matches!(r, Ok(Reply::Imported { found: 1, added: 1, .. })));
+        assert!(with(&h, |s| s.panic_in.take()).is_some());
+        assert_eq!(count(&h), 1);
+    }
+
+    #[test]
+    fn an_import_needs_permission_before_the_file_is_touched() {
+        let (_dir, h) = running();
+        let c = Connection::open(&h, Role::Cli).unwrap();
+        let r = c.import(|| panic!("it was read"));
+        assert_eq!(r.unwrap_err().code, Code::NotAllowed);
+    }
+
+    #[test]
+    fn a_panic_while_reading_an_export_is_only_that_clients_trouble() {
+        let (_dir, h) = running();
+        unlock(&h).unwrap();
+        let c = Connection::open(&h, Role::Window).unwrap();
+        let f = c.import(|| panic!("on purpose, while reading")).unwrap_err();
+        assert!(f.code == Code::Failed && f.message.contains("nothing was imported"), "{}", f.message);
+        assert!(h.unlocked() && !is_locked(&h));
+        assert!(matches!(c.import(an_export), Ok(Reply::Imported { added: 1, .. })));
+        assert_eq!(count(&h), 1);
     }
 
     #[test]

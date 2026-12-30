@@ -3,14 +3,15 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ferrokey_core::edit::{self, Fields, Put};
 use ferrokey_core::entry::{Entry, MatchRule, VaultData};
+use ferrokey_core::import::{self, ImportReport};
+use ferrokey_core::sequence;
 use ferrokey_core::vault::{KdfParams, VaultError};
 use ferrokey_core::window::{self, WindowInfo};
-use ferrokey_core::{import, sequence};
 use zeroize::Zeroizing;
 
 use crate::config::Config;
@@ -33,8 +34,8 @@ pub struct ClientId(u64);
 
 struct Client {
     role: Role,
-    /// A command line that gave the password. Always false for a window.
-    authorised: bool,
+    /// When a command line with access last used it. None = it has none. Always None for a window.
+    authorised: Option<Instant>,
 }
 
 pub struct Service {
@@ -45,6 +46,8 @@ pub struct Service {
     last_client: u64,
     /// Open while the user has it unlocked or a command line is authorised, and no longer.
     store: Option<Store>,
+    /// The open vault's file was gone when last looked at.
+    was_missing: bool,
     /// When the user last did something. None = they haven't unlocked.
     active: Option<Instant>,
     /// Panic at the next call of this name.
@@ -68,6 +71,7 @@ impl Service {
             clients: HashMap::new(),
             last_client: 0,
             store: None,
+            was_missing: false,
             active: None,
             #[cfg(test)]
             panic_in: None,
@@ -77,7 +81,7 @@ impl Service {
     pub fn connect(&mut self, role: Role) -> ClientId {
         self.last_client += 1;
         let id = ClientId(self.last_client);
-        self.clients.insert(id, Client { role, authorised: false });
+        self.clients.insert(id, Client { role, authorised: None });
         id
     }
 
@@ -92,11 +96,8 @@ impl Service {
         #[cfg(test)]
         self.panic_if_asked("handle");
         // The PC may have slept since the last tick.
-        self.lock_if_idle(now);
-        let Some(client) = self.clients.get(&c) else {
-            return Err(failure(Code::NotAllowed, "this connection isn't open any more"));
-        };
-        match (req, client.role) {
+        self.end_idle(now);
+        match (req, self.client(c)?.role) {
             (Request::Status, _) => self.status(),
             (Request::Create { password }, _) => self.create(c, &password, now),
             (Request::Unlock { password }, Role::Window) | (Request::Auth { password }, Role::Cli) => {
@@ -112,31 +113,58 @@ impl Service {
             (Request::Auth { .. }, Role::Window) => {
                 Err(failure(Code::NotAllowed, "the window has to unlock Ferrokey instead"))
             }
-            (_, Role::Window) if self.active.is_none() => Err(failure(Code::Locked, "Ferrokey is locked")),
-            (_, Role::Cli) if !client.authorised => {
-                Err(failure(Code::NotAllowed, "the master password is needed first"))
+            (Request::Import { file, include_trash }, _) => {
+                self.permit(c, now)?;
+                self.merge(c, read_export(&file, include_trash)?, now)
             }
-            (req, role) => {
-                if role == Role::Window {
-                    self.active = Some(now);
-                }
+            (req, _) => {
+                self.permit(c, now)?;
                 self.use_vault(req)
             }
         }
+    }
+
+    /// May this caller use the vault now? Counts as using it.
+    pub(crate) fn permit(&mut self, c: ClientId, now: Instant) -> Result<(), Failure> {
+        self.end_idle(now);
+        let client = self.client(c)?;
+        let (last_used, refusal) = match client.role {
+            Role::Window => (&mut self.active, failure(Code::Locked, "Ferrokey is locked")),
+            Role::Cli => (&mut client.authorised, failure(Code::NotAllowed, "the master password is needed first")),
+        };
+        *last_used.as_mut().ok_or(refusal)? = now;
+        Ok(())
+    }
+
+    /// The second half of `Import`. Asks again whether the caller may: reading the file can take long enough for
+    /// Ferrokey to be locked meanwhile.
+    pub(crate) fn merge(&mut self, c: ClientId, export: ImportReport, now: Instant) -> Response {
+        self.permit(c, now)?;
+        let found = export.entries.len();
+        let stats = self.change(|d| import::merge(d, export.entries, unix_now()))?;
+        Ok(Reply::Imported {
+            found,
+            added: stats.added,
+            updated: stats.updated,
+            unchanged: stats.unchanged,
+            kept: stats.kept,
+            skipped_trashed: export.skipped_trashed,
+            skipped_other: export.skipped_other,
+        })
     }
 
     /// Call every second or so.
     pub fn tick(&mut self, now: Instant) {
         #[cfg(test)]
         self.panic_if_asked("tick");
-        self.lock_if_idle(now);
+        self.end_idle(now);
     }
 
     /// For everyone: command lines have to give the password again too.
     pub fn lock(&mut self) {
         self.active = None;
-        self.clients.values_mut().for_each(|c| c.authorised = false);
-        self.store = None;
+        self.clients.values_mut().for_each(|c| c.authorised = None);
+        self.close_if_unneeded();
     }
 
     /// Has the user unlocked it? A command line with access doesn't count.
@@ -144,30 +172,47 @@ impl Service {
         self.active.is_some()
     }
 
-    fn lock_if_idle(&mut self, now: Instant) {
+    fn client(&mut self, c: ClientId) -> Result<&mut Client, Failure> {
+        self.clients.get_mut(&c).ok_or_else(|| failure(Code::NotAllowed, "this connection isn't open any more"))
+    }
+
+    /// Lock when the user has been away, and end the access of each command line that has been quiet as long.
+    fn end_idle(&mut self, now: Instant) {
         // 0 counts as one minute, as it always has.
         let idle = Duration::from_secs(self.cfg.lock_minutes.max(1).saturating_mul(60));
-        if self.active.is_some_and(|t| now.saturating_duration_since(t) > idle) {
+        let over = |t: Instant| now.saturating_duration_since(t) > idle;
+        if self.active.is_some_and(over) {
             self.lock();
         }
+        for client in self.clients.values_mut() {
+            client.authorised.take_if(|t| over(*t));
+        }
+        self.close_if_unneeded();
     }
 
     fn close_if_unneeded(&mut self) {
-        if self.active.is_none() && !self.clients.values().any(|c| c.authorised) {
+        if self.active.is_none() && self.clients.values().all(|c| c.authorised.is_none()) {
             self.store = None;
+            self.was_missing = false;
         }
     }
 
     // ------------------------------------------------------------ before the password
 
+    /// Of the open vault, whatever the settings say about it by now. Their advice may be to restart, which would
+    /// throw away what's in memory.
     fn vault_path(&self) -> Result<PathBuf, Failure> {
-        self.cfg.vault_path(&self.dir).map_err(|e| failure(Code::Failed, e))
+        match &self.store {
+            Some(store) => Ok(store.path().into()),
+            None => self.cfg.vault_path(&self.dir).map_err(|e| failure(Code::Failed, e)),
+        }
     }
 
-    fn status(&self) -> Response {
+    fn status(&mut self) -> Response {
         let vault = self.vault_path()?;
         // Not knowing isn't the same as there being none.
         let exists = vault.try_exists().map_err(|e| failure(Code::Failed, format!("{}: {e}", vault.display())))?;
+        self.was_missing |= self.store.is_some() && !exists;
         Ok(Reply::Status { exists, locked: !self.unlocked(), vault })
     }
 
@@ -178,8 +223,8 @@ impl Service {
         }
         // What's in memory may be the last copy.
         if self.store.is_some() {
-            let m = format!("the vault is open, but its file {} is gone; put that back first", path.display());
-            return Err(failure(Code::Invalid, m));
+            let gone = self.store_failure(StoreError::Missing(path));
+            return Err(Failure { code: Code::Invalid, ..gone });
         }
         check_new_password(password)?;
         match Store::create(&path, password, self.kdf) {
@@ -208,9 +253,7 @@ impl Service {
             }
         };
         if !right {
-            if let Some(client) = self.clients.get_mut(&c) {
-                client.authorised = false;
-            }
+            self.client(c)?.authorised = None;
             self.close_if_unneeded();
             return Err(failure(Code::WrongPassword, VaultError::WrongPassword));
         }
@@ -221,7 +264,7 @@ impl Service {
     fn admit(&mut self, c: ClientId, now: Instant) {
         match self.clients.get_mut(&c) {
             Some(Client { role: Role::Window, .. }) => self.active = Some(now),
-            Some(client) => client.authorised = true,
+            Some(client) => client.authorised = Some(now),
             None => {}
         }
     }
@@ -258,7 +301,6 @@ impl Service {
                     Err(no_such_login())
                 }
             }
-            Request::Import { file, include_trash } => self.import(&file, include_trash),
             Request::ChangePassword { new } => {
                 check_new_password(&new)?;
                 let result = self.store()?.change_password(&new);
@@ -268,35 +310,18 @@ impl Service {
             | Request::Create { .. }
             | Request::Auth { .. }
             | Request::Unlock { .. }
-            | Request::Lock => Err(failure(Code::Failed, "this request doesn't need the vault")),
+            | Request::Lock
+            | Request::Import { .. } => Err(failure(Code::Failed, "this request is answered elsewhere")),
         }
-    }
-
-    fn import(&mut self, file: &Path, include_trash: bool) -> Response {
-        let raw = read_export(file)?;
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let report = import::protonpass::parse(&name, &raw, include_trash, unix_now())
-            .map_err(|e| failure(Code::Invalid, format!("{}: {e}", file.display())))?;
-        let found = report.entries.len();
-        let stats = self.change(|d| import::merge(d, report.entries, unix_now()))?;
-        Ok(Reply::Imported {
-            found,
-            added: stats.added,
-            updated: stats.updated,
-            unchanged: stats.unchanged,
-            kept: stats.kept,
-            skipped_trashed: report.skipped_trashed,
-            skipped_other: report.skipped_other,
-        })
     }
 
     fn password_changed(&mut self, result: Result<(), StoreError>) -> Response {
-        match result {
-            Ok(()) => Ok(Reply::Ok),
+        let reply = match result {
             // The new password counts all the same, so this mustn't look like a failure.
             Err(e @ StoreError::OldBackupLeft(..)) => Ok(Reply::Warning(e.to_string())),
-            Err(e) => Err(self.store_failure(e)),
-        }
+            result => result.map(|()| Reply::Ok),
+        };
+        self.settle(reply)
     }
 
     // ------------------------------------------------------------ the file
@@ -308,25 +333,50 @@ impl Service {
     /// The vault as it is on disk now, or as we know it if another program holds the file for a moment.
     fn refresh(&mut self) -> Result<&Store, Failure> {
         match self.store()?.refresh() {
-            Ok(_) | Err(StoreError::Io(_)) => self.store().map(|s| &*s),
-            Err(e) => Err(self.store_failure(e)),
+            Err(StoreError::Io(_)) => {}
+            Ok(true) if self.was_missing => return Err(self.store_failure(StoreError::ChangedOutside)),
+            result => {
+                self.settle(result)?;
+            }
         }
+        self.store().map(|s| &*s)
     }
 
     fn change<R>(&mut self, f: impl FnOnce(&mut VaultData) -> R) -> Result<R, Failure> {
         let result = self.store()?.change(f);
-        result.map_err(|e| self.store_failure(e))
+        self.settle(result)
+    }
+
+    /// Success means the file is there and is the one we know.
+    fn settle<R>(&mut self, result: Result<R, StoreError>) -> Result<R, Failure> {
+        match result {
+            Ok(done) => {
+                self.was_missing = false;
+                Ok(done)
+            }
+            Err(e) => Err(self.store_failure(e)),
+        }
     }
 
     /// What went wrong with the vault that's open. Locks if its file is no longer that vault.
     fn store_failure(&mut self, e: StoreError) -> Failure {
         match e {
+            // An older copy, most likely, and what was newer here has just made way for it. Said once.
+            StoreError::ChangedOutside if std::mem::take(&mut self.was_missing) => {
+                let m = "the vault file is back, but it isn't the version that was open here, so recent changes may be \
+                         missing. It has been loaded, and nothing was saved; please check your recent changes, then \
+                         try again";
+                failure(Code::ChangedOutside, m)
+            }
             StoreError::ChangedOutside => failure(Code::ChangedOutside, e),
             // Not locked: what's in memory may be the last copy.
             StoreError::Missing(path) => {
+                self.was_missing = true;
                 let m = format!(
-                    "the vault file {} is gone, so nothing was read or saved; put it back (a backup may be beside it, \
-                     ending in .bak) before locking or closing Ferrokey",
+                    "the vault file {} is gone, so nothing was read or saved. Put the original back if you can, for \
+                     example from the Recycle Bin. There may be a backup beside it, ending in .bak, but it may lack the \
+                     most recent change: write down what you changed lately before you restore it, or lock or close \
+                     Ferrokey",
                     path.display()
                 );
                 failure(Code::Failed, m)
@@ -404,7 +454,8 @@ fn check_put(before: Option<&Fields>, after: &Fields) -> Result<(), Failure> {
 fn list(d: &VaultData, query: &str) -> Vec<Summary> {
     let q = query.to_lowercase();
     let has = |s: &str| s.to_lowercase().contains(&q);
-    let fits = |e: &&Entry| has(&e.title) || has(e.login_name()) || has(&e.group) || e.urls.iter().any(|u| has(u));
+    let has_url = |e: &Entry| e.urls.iter().any(|u| has(&without_password(u)));
+    let fits = |e: &&Entry| has(&e.title) || has(e.login_name()) || has(&e.group) || has_url(e);
     let mut found: Vec<&Entry> = d.entries.iter().filter(fits).collect();
     found.sort_by_key(|e| e.title.to_lowercase());
     found.into_iter().map(summary).collect()
@@ -418,16 +469,52 @@ fn summary(e: &Entry) -> Summary {
         title: e.title.clone(),
         login_name: e.login_name().into(),
         group: e.group.clone(),
-        url: e.urls.first().cloned().unwrap_or_default(),
+        url: e.urls.first().map(|u| without_password(u)).unwrap_or_default(),
         rules: e.rules.iter().map(known).collect(),
         has_totp: !e.totp.is_empty(),
     }
 }
 
-fn read_export(path: &Path) -> Result<Zeroizing<Vec<u8>>, Failure> {
+/// `https://user:password@host/x` as `https://host/x`.
+fn without_password(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
+    let host = url[start..end].rfind('@').map_or(start, |i| start + i + 1);
+    [&url[..start], &url[host..]].concat()
+}
+
+/// Read and understand an export: the first half of `Import`. It may take as long as the drive likes, so the
+/// service's thread must not wait for it.
+pub(crate) fn read_export(file: &Path, include_trash: bool) -> Result<ImportReport, Failure> {
+    let raw = read_file(file)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    import::protonpass::parse(&name, &raw, include_trash, unix_now())
+        .map_err(|e| failure(Code::Invalid, format!("{}: {e}", file.display())))
+}
+
+/// Is it on a drive or a network share? Reading a pipe or a device may never end.
+fn is_plain_file(path: &Path) -> bool {
+    // Windows' own reading of it, which knows that some names mean a device wherever they are.
+    let Ok(path) = std::path::absolute(path) else { return false };
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+        // Another PC's pipes, or this one's by its network name.
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            let pipes = ["pipe", "ipc$", "mailslot"].iter().any(|s| share.eq_ignore_ascii_case(s));
+            !pipes && server != "." && server != "?"
+        }
+        Prefix::Verbatim(_) | Prefix::DeviceNS(_) => false,
+    }
+}
+
+fn read_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, Failure> {
     // The tray's current folder isn't the caller's.
     if !path.is_absolute() {
         return Err(failure(Code::Invalid, "give the full path of the file to import"));
+    }
+    if !is_plain_file(path) {
+        return Err(failure(Code::Invalid, "only a file on a drive or a network share can be imported"));
     }
     let failed = |e: std::io::Error| failure(Code::Failed, format!("{}: {e}", path.display()));
     let mut file = File::open(path).map_err(failed)?;
@@ -492,7 +579,15 @@ mod tests {
         assert!(s.store.is_some() && s.unlocked());
         sign_in(&mut s, Role::Cli, PW).1.unwrap();
         s.lock();
-        assert!(s.store.is_none() && s.clients.values().all(|c| !c.authorised));
+        assert!(s.store.is_none() && s.clients.values().all(|c| c.authorised.is_none()));
+
+        // The last one with access stays quiet for too long.
+        let now = Instant::now();
+        sign_in(&mut s, Role::Cli, PW).1.unwrap();
+        s.tick(now + Duration::from_secs(14 * 60));
+        assert!(s.store.is_some());
+        s.tick(now + Duration::from_secs(16 * 60));
+        assert!(s.store.is_none());
     }
 
     #[test]
