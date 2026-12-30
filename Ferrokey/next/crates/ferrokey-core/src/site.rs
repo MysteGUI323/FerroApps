@@ -12,6 +12,10 @@ pub fn page_host(url: &str) -> Option<String> {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next()?;
+    // Browsers read `\` as `/`, so what follows it here isn't the host they'd visit.
+    if authority.contains('\\') {
+        return None;
+    }
     let authority = authority.rsplit('@').next()?; // drop user:pass@
     let host = if authority.starts_with('[') {
         authority.split(']').next()?.trim_start_matches('[').to_string()
@@ -111,9 +115,11 @@ pub fn url_score(e: &Entry, page_url: &str) -> u32 {
         .filter(|u| !(page_insecure && is_https(u)))
         .filter_map(|u| entry_host(u))
         .map(|h| {
+            // With a trailing dot the "site" would be just the last label ("com."), shared by strangers.
+            let dotted = h.ends_with('.') || page.ends_with('.');
             if h == page {
                 100
-            } else if registrable_domain(&h) == page_site {
+            } else if !dotted && registrable_domain(&h) == page_site {
                 60
             } else {
                 0
@@ -205,10 +211,11 @@ pub fn upsert(d: &mut VaultData, url: &str, username: &str, password: &str, new_
     }
 }
 
-/// Take back a login that was just added from the browser. False if it's gone or was edited since.
+/// Take back a login that was just added from the browser. False if it's gone, or was edited, linked to a program
+/// or given its own sequence since (the last two don't move `modified`).
 /// It leaves a deletion record, as the phone may already have the login.
 pub fn undo_added(d: &mut VaultData, id: Uuid, now: i64) -> bool {
-    let untouched = d.get(id).is_some_and(|e| e.modified == e.created);
+    let untouched = d.get(id).is_some_and(|e| e.modified == e.created && e.rules.is_empty() && e.sequence.is_none());
     untouched && d.remove(id, now)
 }
 
@@ -234,6 +241,8 @@ fn title_for(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edit::{Fields, put};
+    use crate::entry::MatchRule;
 
     fn entry(title: &str, url: &str, user: &str, pw: &str) -> Entry {
         let mut e = Entry::new(title, 10);
@@ -253,6 +262,11 @@ mod tests {
         assert_eq!(page_host("http://user:pw@example.org/").as_deref(), Some("example.org"));
         assert_eq!(page_host("chrome://settings"), None);
         assert_eq!(page_host("javascript:alert(1)"), None);
+        // A backslash before the path: the browser goes somewhere else than this would read.
+        assert_eq!(page_host(r"https://evil.test\@github.com/"), None);
+        assert_eq!(page_host(r"https://evil.test\.github.com/"), None);
+        assert_eq!(page_host(r"https://github.com/a\b").as_deref(), Some("github.com"));
+        assert_eq!(page_host(r"https://github.com?a\b").as_deref(), Some("github.com"));
         assert_eq!(registrable_domain("accounts.google.com"), "google.com");
         assert_eq!(registrable_domain("shop.example.com.ph"), "example.com.ph");
         assert_eq!(registrable_domain("bbc.co.uk"), "bbc.co.uk");
@@ -274,6 +288,16 @@ mod tests {
         assert!(for_url(&entries, "https://notgithub.com/").is_empty());
         // https logins don't fill on plain http.
         assert!(for_url(&entries, "http://github.com/login").is_empty());
+    }
+
+    #[test]
+    fn a_trailing_dot_only_matches_the_same_host() {
+        let dotted = entry("A", "https://bank.com.", "", "");
+        assert_eq!(url_score(&dotted, "https://bank.com./"), 100);
+        assert_eq!(url_score(&dotted, "https://www.bank.com./"), 100);
+        assert_eq!(url_score(&dotted, "https://a.bank.com./"), 0);
+        assert_eq!(url_score(&dotted, "https://bank.com/"), 0);
+        assert_eq!(url_score(&entry("A", "https://a.bank.com", "", ""), "https://bank.com./"), 0);
     }
 
     #[test]
@@ -357,5 +381,21 @@ mod tests {
         data.entries[0].touch(10); // edited since
         assert!(!undo_added(&mut data, b, 20));
         assert_eq!(data.entries.len(), 1);
+    }
+
+    #[test]
+    fn undo_keeps_a_login_that_was_linked_or_given_a_sequence() {
+        let link = |f: &mut Fields| f.rules.push(MatchRule { exe: Some("a.exe".into()), ..Default::default() });
+        let sequence = |f: &mut Fields| f.sequence = Some("{PASSWORD}".into());
+        for change in [link as fn(&mut Fields), sequence] {
+            let mut data = VaultData::default();
+            upsert(&mut data, "https://a.com", "me", "x", id(1), 10);
+            let before = Fields::from(data.get(id(1)).unwrap());
+            let mut after = before.clone();
+            change(&mut after);
+            put(&mut data, id(1), Some(&before), &after, 20);
+            assert!(!undo_added(&mut data, id(1), 30));
+            assert_eq!((data.entries.len(), data.deleted.len()), (1, 0));
+        }
     }
 }

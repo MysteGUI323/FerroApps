@@ -7,7 +7,7 @@ use crate::entry::{Entry, MatchRule};
 use crate::site::entry_host;
 
 /// Programs that show every site, so linking one to a login would offer it everywhere.
-const BROWSERS: [&str; 9] = [
+const BROWSERS: [&str; 21] = [
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",
@@ -17,6 +17,18 @@ const BROWSERS: [&str; 9] = [
     "vivaldi.exe",
     "zen.exe",
     "librewolf.exe",
+    "chromium.exe",
+    "arc.exe",
+    "waterfox.exe",
+    "thorium.exe",
+    "floorp.exe",
+    "helium.exe",
+    "mullvadbrowser.exe",
+    "palemoon.exe",
+    "seamonkey.exe",
+    "maxthon.exe",
+    "iexplore.exe",
+    "browser.exe",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -36,7 +48,7 @@ impl WindowInfo {
 pub struct Candidate {
     pub id: Uuid,
     pub score: u32,
-    /// True when an explicit rule matched (not just a URL/title guess).
+    /// True when a rule we fully understand matched (not a URL/title guess, or a rule from a newer version).
     pub explicit: bool,
 }
 
@@ -58,11 +70,17 @@ fn title_matches(rule_title: &str, title: &str) -> bool {
     }
 }
 
-/// Score of a single rule (0 = no match). An exe match is worth more than a title match,
+/// A blank part would match anything, or a program with no name.
+fn is_blank(rule: &MatchRule) -> bool {
+    let exe = |e: &String| e.trim().to_lowercase().trim_end_matches(".exe").trim().is_empty();
+    let title = |t: &String| t.strip_prefix("re:").unwrap_or(t).trim().is_empty();
+    rule.exe.as_ref().is_some_and(exe) || rule.title.as_ref().is_some_and(title)
+}
+
+/// Score of the parts of a rule that we understand (0 = no match). An exe match is worth more than a title match,
 /// and a rule that pins both is the strongest.
 fn rule_score(rule: &MatchRule, win: &WindowInfo) -> u32 {
-    // Unknown fields come from a newer version and may narrow the rule in a way we can't check.
-    if !rule.extra.is_empty() || (rule.exe.is_none() && rule.title.is_none()) {
+    if is_blank(rule) || (rule.exe.is_none() && rule.title.is_none()) {
         return 0;
     }
     let mut score = 0;
@@ -88,6 +106,7 @@ fn url_host(url: &str) -> Option<String> {
     if rest.split(['/', '?', '#']).next()?.contains(['@', '[']) {
         return None;
     }
+    // Only web addresses: "androidapp://" and "ftp://" ones give no guess.
     let host = entry_host(url)?;
     let host = host.trim_start_matches("www.");
     host.contains('.').then(|| host.to_string())
@@ -166,9 +185,16 @@ pub fn candidates(entries: &[Entry], w: &WindowInfo) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = entries
         .iter()
         .filter_map(|e| {
-            let explicit = e.rules.iter().map(|r| rule_score(r, w)).max().unwrap_or(0);
-            if explicit > 0 {
-                return Some(Candidate { id: e.id, score: explicit, explicit: true });
+            // Unknown fields come from a newer version and may narrow a rule in a way we can't check,
+            // so such a rule can get a login offered, but not typed.
+            let (mut sure, mut unsure) = (0, 0);
+            for r in &e.rules {
+                let best = if r.extra.is_empty() { &mut sure } else { &mut unsure };
+                *best = rule_score(r, w).max(*best);
+            }
+            let score = sure.max(unsure);
+            if score > 0 {
+                return Some(Candidate { id: e.id, score, explicit: sure == score });
             }
             if e.rules.is_empty() {
                 let s = implicit_score(e, w);
@@ -184,13 +210,10 @@ pub fn candidates(entries: &[Entry], w: &WindowInfo) -> Vec<Candidate> {
 }
 
 /// Auto-type straight away only when there is a single clear winner from an explicit rule.
-/// Anything else (guesses, ties) should go through the picker.
+/// Anything else (guesses, ties, a newer version's rule scoring as high) should go through the picker.
 pub fn clear_winner(c: &[Candidate]) -> Option<Uuid> {
-    match c {
-        [only] if only.explicit => Some(only.id),
-        [first, second, ..] if first.explicit && first.score > second.score => Some(first.id),
-        _ => None,
-    }
+    let best = c.iter().filter(|c| c.explicit).max_by_key(|c| c.score)?;
+    c.iter().all(|o| std::ptr::eq(o, best) || o.score < best.score).then_some(best.id)
 }
 
 /// The rule that would link a login to this window (its exe).
@@ -287,20 +310,86 @@ mod tests {
         }
     }
 
+    fn linked(rule: MatchRule) -> Entry {
+        let mut e = Entry::new("A", 0);
+        e.rules.push(rule);
+        e
+    }
+
+    /// As a newer version might write it.
+    fn newer(mut rule: MatchRule) -> MatchRule {
+        rule.extra.insert("class".into(), "x".into());
+        rule
+    }
+
+    fn found(entries: &[Entry]) -> (Vec<(u32, bool)>, Option<Uuid>) {
+        let c = candidates(entries, &win("Steam", r"C:\x\steam.exe"));
+        (c.iter().map(|c| (c.score, c.explicit)).collect(), clear_winner(&c))
+    }
+
+    fn both() -> MatchRule {
+        MatchRule { exe: Some("steam.exe".into()), title: Some("Steam".into()), ..Default::default() }
+    }
+
     #[test]
-    fn a_rule_from_a_newer_version_never_matches() {
-        let w = win("Steam", r"C:\x\steam.exe");
-        for mut r in [exe_rule("steam.exe"), title_rule("Steam")] {
-            assert!(rule_score(&r, &w) > 0);
-            r.extra.insert("class".into(), "x".into());
-            assert_eq!(rule_score(&r, &w), 0);
-            let mut e = with_url("Steam", "https://steam.com");
-            e.rules.push(r);
-            // Nor does the entry fall back to guessing: it still has a link of its own.
-            assert!(candidates(std::slice::from_ref(&e), &w).is_empty());
-            // A rule we do understand still counts.
-            e.rules.push(exe_rule("steam"));
-            assert_eq!(candidates(std::slice::from_ref(&e), &w)[0].score, 100);
+    fn a_rule_from_a_newer_version_is_offered_but_never_typed_unasked() {
+        for r in [exe_rule("steam.exe"), title_rule("Steam"), both()] {
+            let score = rule_score(&r, &win("Steam", r"C:\x\steam.exe"));
+            assert!(score > 0);
+            assert_eq!(found(&[linked(newer(r))]), (vec![(score, false)], None));
+        }
+        // Its known parts still have to match, and it never falls back to guessing from the URL.
+        let mut e = with_url("Steam", "https://steam.com");
+        e.rules.push(newer(exe_rule("other.exe")));
+        assert_eq!(found(&[e]), (vec![], None));
+        assert_eq!(found(&[linked(newer(MatchRule::default()))]), (vec![], None));
+    }
+
+    #[test]
+    fn a_newer_rule_stops_another_login_being_typed_unless_that_one_is_clearly_ahead() {
+        let plain = linked(exe_rule("steam.exe"));
+        let unsure = linked(newer(exe_rule("steam.exe")));
+        assert_eq!(found(&[plain.clone(), unsure.clone()]).1, None);
+        assert_eq!(found(&[unsure.clone(), plain.clone()]).1, None);
+        assert_eq!(found(&[plain.clone(), linked(newer(both()))]).1, None);
+        let strong = linked(both());
+        assert_eq!(found(&[unsure, strong.clone()]).1, Some(strong.id));
+    }
+
+    #[test]
+    fn one_login_with_both_kinds_of_rule() {
+        let mut e = linked(exe_rule("steam.exe"));
+        e.rules.push(newer(exe_rule("steam.exe")));
+        assert_eq!(found(std::slice::from_ref(&e)), (vec![(100, true)], Some(e.id)));
+        // The newer rule would rank it higher than we can vouch for, so ask.
+        e.rules.push(newer(both()));
+        assert_eq!(found(&[e]), (vec![(160, false)], None));
+    }
+
+    #[test]
+    fn blank_rules_never_match() {
+        let w = win("Steam  Sign In", "");
+        let exe_w = win("Steam  Sign In", r"C:\x\steam.exe");
+        for blank in ["", " ", "\t", ".exe", ".EXE", " .exe ", ".exe.exe"] {
+            for w in [&w, &exe_w] {
+                assert_eq!(rule_score(&exe_rule(blank), w), 0, "{blank:?}");
+                let with_title = MatchRule { title: Some("Steam".into()), ..exe_rule(blank) };
+                assert_eq!(rule_score(&with_title, w), 0, "{blank:?}");
+            }
+        }
+        for blank in ["", " ", "  ", "re:", "re: ", "re:  "] {
+            assert_eq!(rule_score(&title_rule(blank), &exe_w), 0, "{blank:?}");
+            let with_exe = MatchRule { exe: Some("steam.exe".into()), ..title_rule(blank) };
+            assert_eq!(rule_score(&with_exe, &exe_w), 0, "{blank:?}");
+        }
+    }
+
+    /// The old parser did read these. Reading hosts the same way as for pages gives that up.
+    #[test]
+    fn saved_urls_that_are_not_web_pages_give_no_title_guess() {
+        for url in ["androidapp://com.example.app", "ftp://example.com"] {
+            let w = win("example example.com com.example.app", r"C:\x\a.exe");
+            assert!(candidates(&[with_url("zz", url)], &w).is_empty(), "{url}");
         }
     }
 
@@ -337,7 +426,19 @@ mod tests {
     }
 
     #[test]
+    fn linked_browsers_keep_matching() {
+        let r = MatchRule { exe: Some("chrome.exe".into()), title: Some("Steam".into()), ..Default::default() };
+        let e = linked(r);
+        let c = candidates(std::slice::from_ref(&e), &win("Steam - Google Chrome", r"C:\x\chrome.exe"));
+        assert_eq!(clear_winner(&c), Some(e.id));
+    }
+
+    #[test]
     fn browsers_are_never_linked() {
+        for b in ["chromium", "arc", "waterfox", "thorium", "zen", "librewolf", "floorp", "firefox", "msedge", "helium"]
+        {
+            assert_eq!(suggested_rule(&win("Sign in", &format!(r"C:\x\{b}.exe"))), None, "{b}");
+        }
         assert_eq!(suggested_rule(&win("Steam", r"C:\x\Steam.exe")), Some(exe_rule("Steam.exe")));
         for b in BROWSERS {
             assert_eq!(suggested_rule(&win("Sign in", &format!(r"C:\x\{}", b.to_uppercase()))), None, "{b}");

@@ -15,6 +15,13 @@ const CASES: &[(&str, &str, u32)] = &[
     ("https://a.com.ph", "https://b.com.ph", 0),
     ("github.com/login", "https://github.com", 100),
     ("https://github.com", "file:///github.com", 0),
+    // Added after the first table. Browsers read `\` as `/`, so these pages are on evil.test.
+    ("https://github.com", r"https://evil.test\@github.com/", 0),
+    ("https://github.com", r"https://evil.test\.github.com/", 0),
+    // A name ending in a dot has no "same site": it would be the last label alone.
+    ("https://bank.com.", "https://evil.com./", 0),
+    ("https://10.0.0.4.", "https://9.9.9.4.", 0),
+    ("https://bank.com", "https://bank.com./", 0),
 ];
 
 #[test]
