@@ -4,10 +4,20 @@ A webcam app for Windows 11 that lets you flip, rotate, zoom and pan your camera
 gives that same picture to other apps (Discord and so on) as a camera called **FerroCam**.
 
 - Flip horizontal or vertical, rotate 90 / 180 / 270, zoom up to 8×, drag to pan
+- **Follow my face**: zooms in and keeps your face centred as you move, in Discord and recordings too.
+  Pick Wide, Medium or Close; drag the picture to take over by hand
+- **Clean up picture** smooths away the webcam's blocky squares and blotches, and **Auto light**
+  lifts shadows and restores contrast. Both are on by default; untick either one
+- Three saved views for your favourite framings, plus brightness and contrast
 - Changes apply live, even mid-call
+- The picture fits any window size. Hide the settings with the button at the bottom right, or press P;
+  the arrow keys move a zoomed picture
 - Take photos (PNG, saved to `Pictures\FerroCam`) and record video (MP4, saved to `Videos\FerroCam`)
 - Lives in the tray when you close the window; can start with Windows
-- No network access, no telemetry
+- **Quit when idle** closes it after 15 minutes to 2 hours of not being used. Off by default; once
+  it has quit, open FerroCam again before a call
+- No network access, no telemetry. Faces are found by Windows' own detector, on your PC;
+  nothing about them is stored
 
 **Needs Windows 11.** It won't open on Windows 10, which has no virtual camera support.
 

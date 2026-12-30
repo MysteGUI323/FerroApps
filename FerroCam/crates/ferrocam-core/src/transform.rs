@@ -1,8 +1,11 @@
 //! Orientation pipeline: flip H, flip V, rotate clockwise, crop to fill, zoom, pan.
+//! Scaling is smooth, so a slowly gliding picture doesn't shimmer.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::frame::Frame;
+use crate::framing::Aim;
+use crate::wide::wide;
 
 pub const MIN_ZOOM: f32 = 1.0;
 pub const MAX_ZOOM: f32 = 8.0;
@@ -35,6 +38,16 @@ impl Rotation {
             270 => Rotation::R270,
             _ => Rotation::R0,
         }
+    }
+
+    /// A quarter turn further clockwise.
+    pub fn right(self) -> Rotation {
+        Rotation::from_degrees((self.degrees() as i64 + 90) % 360)
+    }
+
+    /// A quarter turn further anticlockwise.
+    pub fn left(self) -> Rotation {
+        Rotation::from_degrees((self.degrees() as i64 + 270) % 360)
     }
 
     fn swaps_axes(self) -> bool {
@@ -149,6 +162,59 @@ fn pan_for(c: f32, mid: f32, slack: f32) -> f32 {
 }
 
 impl Orientation {
+    /// The size of the whole picture once it is rotated.
+    pub fn upright_size(&self, src: (u32, u32)) -> (u32, u32) {
+        if self.rotation.swaps_axes() {
+            (src.1, src.0)
+        } else {
+            src
+        }
+    }
+
+    /// The share of the upright picture's width and height that fits a frame
+    /// of size `out` at 1x zoom.
+    pub fn visible_at_1x(&self, src: (u32, u32), out: (u32, u32)) -> (f32, f32) {
+        if src.0 == 0 || src.1 == 0 || out.0 == 0 || out.1 == 0 {
+            return (1.0, 1.0);
+        }
+        let v = view(&Orientation { zoom: 1.0, ..*self }, src, out);
+        (out.0 as f32 / v.s / v.wr, out.1 as f32 / v.s / v.hr)
+    }
+
+    /// The same flips and rotation, zoomed and moved to look at `aim`. It
+    /// stops where the picture's edge reaches the frame's.
+    pub fn aimed_at(self, src: (u32, u32), out: (u32, u32), aim: Aim) -> Orientation {
+        let o = Orientation {
+            zoom: aim.zoom,
+            ..self
+        }
+        .sanitized();
+        if src.0 == 0 || src.1 == 0 || out.0 == 0 || out.1 == 0 {
+            return o;
+        }
+        let v = view(&o, src, out);
+        Orientation {
+            pan_x: pan_for(aim.cx * v.wr, v.wr / 2.0, v.slack_x),
+            pan_y: pan_for(aim.cy * v.hr, v.hr / 2.0, v.slack_y),
+            ..o
+        }
+        .sanitized()
+    }
+
+    /// Where this orientation looks: the reverse of `aimed_at`.
+    pub fn aim(self, src: (u32, u32), out: (u32, u32)) -> Aim {
+        let o = self.sanitized();
+        if src.0 == 0 || src.1 == 0 || out.0 == 0 || out.1 == 0 {
+            return Aim::WIDE;
+        }
+        let v = view(&o, src, out);
+        Aim {
+            cx: v.cx / v.wr,
+            cy: v.cy / v.hr,
+            zoom: o.zoom,
+        }
+    }
+
     /// Move the picture by (`dx`, `dy`) output pixels, as when dragging it
     /// with the mouse. It stops where the picture's edge reaches the frame's.
     pub fn dragged(self, src: (u32, u32), out: (u32, u32), dx: f32, dy: f32) -> Orientation {
@@ -209,13 +275,72 @@ impl Orientation {
     }
 }
 
+/// Where one output column (or row) reads the source: two neighbouring pixels,
+/// as offsets into the source, and how much of the second to blend in (0-256).
+#[derive(Clone, Copy)]
+struct Tap {
+    a: usize,
+    b: usize,
+    weight: u16,
+}
+
+/// The tap for position `p` along a source axis of `n` pixels, `step` apart.
+/// Positions past either end read the edge pixel.
+fn tap(p: f32, n: usize, step: usize) -> Tap {
+    let p = (p - 0.5).clamp(0.0, (n - 1) as f32);
+    let i = p as usize;
+    Tap {
+        a: i * step,
+        b: (i + 1).min(n - 1) * step,
+        weight: ((p - i as f32) * 256.0 + 0.5) as u16,
+    }
+}
+
+const OPAQUE: u32 = 0xFF00_0000;
+
+/// Blend two BGRA pixels, two channels at a time; the result is opaque.
+#[inline(always)]
+fn blend(a: [u8; 4], b: [u8; 4], weight: u16) -> [u8; 4] {
+    const PAIR: u32 = 0x00FF_00FF;
+    const HALF: u32 = 0x0080_0080;
+    let (a, b) = (u32::from_le_bytes(a), u32::from_le_bytes(b));
+    let (wb, wa) = (weight as u32, 256 - weight as u32);
+    let br = (((a & PAIR) * wa + (b & PAIR) * wb + HALF) >> 8) & PAIR;
+    let g = (((a >> 8) & 0xFF) * wa + ((b >> 8) & 0xFF) * wb + 0x80) & 0xFF00;
+    (br | g | OPAQUE).to_le_bytes()
+}
+
+/// One output row's worth of pixels taken from a single source line.
+fn sample_line(src: &[[u8; 4]], by_x: &[Tap], line: usize, exact: bool, out: &mut [[u8; 4]]) {
+    if exact {
+        for (d, t) in out.iter_mut().zip(by_x) {
+            *d = (u32::from_le_bytes(src[line + t.a]) | OPAQUE).to_le_bytes();
+        }
+    } else {
+        for (d, t) in out.iter_mut().zip(by_x) {
+            *d = blend(src[line + t.a], src[line + t.b], t.weight);
+        }
+    }
+}
+
+wide! {
+/// Blend two whole lines, pixel by pixel.
+fn blend_lines(a: &[[u8; 4]], b: &[[u8; 4]], weight: u16, out: &mut [[u8; 4]]) {
+    let (wb, wa) = (weight, 256 - weight);
+    let lines = a.as_flattened().iter().zip(b.as_flattened());
+    for (d, (&a, &b)) in out.as_flattened_mut().iter_mut().zip(lines) {
+        *d = ((a as u16 * wa + b as u16 * wb + 128) >> 8) as u8;
+    }
+}
+}
+
 /// Render `src` into `out` (any size) with the given orientation, crop to fill
-/// and nearest-neighbor sampling. Never leaves empty areas. Output pixels are
+/// and smooth (bilinear) scaling. Never leaves empty areas. Output pixels are
 /// always opaque (webcam RGB32 leaves alpha undefined).
 ///
-/// The mapping is separable: each output column and row contributes a fixed
-/// offset into the source, so two small tables turn the inner loop into a
-/// gather.
+/// The mapping is separable, so each source line is scaled across once and
+/// then blended with its neighbour for every output row that falls between
+/// the two. When zoomed in, most rows reuse lines that are already scaled.
 pub fn render(src: &Frame, o: &Orientation, out: &mut Frame) {
     let o = o.sanitized();
     if src.width == 0 || src.height == 0 || out.width == 0 || out.height == 0 {
@@ -225,11 +350,10 @@ pub fn render(src: &Frame, o: &Orientation, out: &mut Frame) {
     let out_w = out.width as usize;
     let out_h = out.height as usize;
     let out_px = out.data.as_chunks_mut::<4>().0;
-    let opaque = |p: [u8; 4]| (u32::from_le_bytes(p) | 0xFF00_0000).to_le_bytes();
 
     if o == Orientation::default() && src.width == out.width && src.height == out.height {
         for (d, s) in out_px.iter_mut().zip(src_px) {
-            *d = opaque(*s);
+            *d = (u32::from_le_bytes(*s) | OPAQUE).to_le_bytes();
         }
         return;
     }
@@ -240,36 +364,53 @@ pub fn render(src: &Frame, o: &Orientation, out: &mut Frame) {
     let (sw, sh) = (src.width as usize, src.height as usize);
 
     // Source column / row for a coordinate in the unflipped source image.
-    // Float-to-int casts saturate, so negatives and NaN become 0.
-    let col = |fx: f32| ((if o.flip_h { w - fx } else { fx }) as usize).min(sw - 1);
-    let row = |fy: f32| ((if o.flip_v { h - fy } else { fy }) as usize).min(sh - 1);
+    let col = |fx: f32| tap(if o.flip_h { w - fx } else { fx }, sw, 1);
+    let row = |fy: f32| tap(if o.flip_v { h - fy } else { fy }, sh, sw);
     let rx = |x: usize| cx + (x as f32 + 0.5 - wo / 2.0) / s;
     let ry = |y: usize| cy + (y as f32 + 0.5 - ho / 2.0) / s;
 
     // Source pixel index = by_x[x] + by_y[y].
-    let (by_x, by_y): (Vec<usize>, Vec<usize>) = match o.rotation {
+    let (by_x, by_y): (Vec<Tap>, Vec<Tap>) = match o.rotation {
         Rotation::R0 => (
             (0..out_w).map(|x| col(rx(x))).collect(),
-            (0..out_h).map(|y| row(ry(y)) * sw).collect(),
+            (0..out_h).map(|y| row(ry(y))).collect(),
         ),
         Rotation::R180 => (
             (0..out_w).map(|x| col(w - rx(x))).collect(),
-            (0..out_h).map(|y| row(h - ry(y)) * sw).collect(),
+            (0..out_h).map(|y| row(h - ry(y))).collect(),
         ),
         Rotation::R90 => (
-            (0..out_w).map(|x| row(h - rx(x)) * sw).collect(),
+            (0..out_w).map(|x| row(h - rx(x))).collect(),
             (0..out_h).map(|y| col(ry(y))).collect(),
         ),
         Rotation::R270 => (
-            (0..out_w).map(|x| row(rx(x)) * sw).collect(),
+            (0..out_w).map(|x| row(rx(x))).collect(),
             (0..out_h).map(|y| col(w - ry(y))).collect(),
         ),
     };
 
-    for (out_row, &oy) in out_px.chunks_exact_mut(out_w).zip(&by_y) {
-        for (d, &ox) in out_row.iter_mut().zip(&by_x) {
-            *d = opaque(src_px[ox + oy]);
+    let exact = by_x.iter().all(|t| t.weight == 0);
+    // The two most recently scaled source lines, and which lines they are.
+    let mut lines = [vec![[0u8; 4]; out_w], vec![[0u8; 4]; out_w]];
+    let mut held = [usize::MAX; 2];
+    for (out_row, t) in out_px.chunks_exact_mut(out_w).zip(&by_y) {
+        if t.weight == 0 && !held.contains(&t.a) {
+            sample_line(src_px, &by_x, t.a, exact, out_row);
+            continue;
         }
+        let mut slot_of = |line: usize, keep: usize| {
+            if let Some(i) = held.iter().position(|&l| l == line) {
+                return i;
+            }
+            // Replace the line this row doesn't need.
+            let i = usize::from(held[0] == keep);
+            sample_line(src_px, &by_x, line, exact, &mut lines[i]);
+            held[i] = line;
+            i
+        };
+        let a = slot_of(t.a, t.b);
+        let b = slot_of(t.b, t.a);
+        blend_lines(&lines[a], &lines[b], t.weight, out_row);
     }
 }
 
@@ -316,6 +457,16 @@ mod tests {
     }
 
     const SIZE: (u32, u32) = (160, 90);
+
+    #[test]
+    fn quarter_turns_go_all_the_way_round() {
+        let mut r = Rotation::R0;
+        for want in [90, 180, 270, 0] {
+            assert_eq!(r.right().left(), r);
+            r = r.right();
+            assert_eq!(r.degrees(), want);
+        }
+    }
 
     #[test]
     fn dragging_moves_the_picture_with_the_cursor() {
@@ -511,8 +662,9 @@ mod tests {
             4,
             2,
         );
-        assert_eq!(row(&out, 0), [5, 5, 1, 1]);
-        assert_eq!(row(&out, 1), [6, 6, 2, 2]);
+        // Left column shows the bottom of the source, right column its top.
+        assert_eq!(row(&out, 0), [5, 4, 2, 1]);
+        assert_eq!(row(&out, 1), [6, 5, 3, 2]);
     }
 
     #[test]
@@ -526,15 +678,15 @@ mod tests {
             4,
             2,
         );
-        assert_eq!(row(&out, 0), [2, 2, 6, 6]);
-        assert_eq!(row(&out, 1), [1, 1, 5, 5]);
+        assert_eq!(row(&out, 0), [2, 3, 5, 6]);
+        assert_eq!(row(&out, 1), [1, 2, 4, 5]);
     }
 
     #[test]
     fn zoom2_center() {
         let out = run(&test_frame(4, 2), Orientation { zoom: 2.0, ..o() }, 4, 2);
-        assert_eq!(row(&out, 0), [1, 1, 2, 2]);
-        assert_eq!(row(&out, 1), [5, 5, 6, 6]);
+        assert_eq!(row(&out, 0), [2, 2, 3, 3]);
+        assert_eq!(row(&out, 1), [4, 4, 5, 5]);
     }
 
     #[test]
@@ -549,7 +701,7 @@ mod tests {
             4,
             2,
         );
-        assert_eq!(row(&out, 0), [2, 2, 3, 3]);
+        assert_eq!(row(&out, 0), [3, 3, 4, 4]);
     }
 
     #[test]
@@ -564,7 +716,7 @@ mod tests {
             4,
             2,
         );
-        assert_eq!(row(&out, 0), [2, 2, 3, 3]);
+        assert_eq!(row(&out, 0), [3, 3, 4, 4]);
     }
 
     #[test]
@@ -622,28 +774,38 @@ mod tests {
     }
 
     #[test]
-    fn rot90_with_flips_and_zoom_matches_reference() {
-        // Compare the fast path with a direct per-pixel reference on a bigger frame.
-        let src = test_frame(16, 12);
-        for rot in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270] {
-            for (fh, fv) in [(false, false), (true, false), (false, true), (true, true)] {
-                let ori = Orientation {
-                    flip_h: fh,
-                    flip_v: fv,
-                    rotation: rot,
-                    zoom: 1.7,
-                    pan_x: 0.3,
-                    pan_y: -0.6,
-                };
-                let out = run(&src, ori, 10, 6);
-                let want = reference(&src, &ori, 10, 6);
-                assert_eq!(out.data, want.data, "{rot:?} flip_h={fh} flip_v={fv}");
-            }
+    fn aiming_and_reading_the_aim_are_opposites() {
+        for rotation in [Rotation::R0, Rotation::R90] {
+            let start = Orientation {
+                rotation,
+                zoom: 2.0,
+                pan_x: 0.4,
+                pan_y: -0.7,
+                ..o()
+            };
+            let (src, out) = ((640, 480), (1280, 720));
+            let back = start.aimed_at(src, out, start.aim(src, out));
+            assert!((back.pan_x - 0.4).abs() < 1e-3 && (back.pan_y + 0.7).abs() < 1e-3);
         }
     }
 
-    /// The original per-pixel algorithm, kept as the specification.
-    fn reference(src: &Frame, o: &Orientation, wo: u32, ho: u32) -> Frame {
+    #[test]
+    fn a_wide_frame_shows_a_slice_of_a_tall_picture() {
+        let turned = Orientation {
+            rotation: Rotation::R90,
+            ..o()
+        };
+        let (w, h) = turned.visible_at_1x((1280, 720), (1280, 720));
+        assert!(
+            (w - 1.0).abs() < 1e-3 && (h - 0.316).abs() < 1e-3,
+            "{w} {h}"
+        );
+        assert_eq!(o().visible_at_1x(SIZE, SIZE), (1.0, 1.0));
+    }
+
+    /// The per-pixel algorithm, kept as the specification: each output pixel
+    /// blends the four source pixels around the point it shows.
+    fn reference(src: &Frame, o: &Orientation, wo: u32, ho: u32) -> Vec<f32> {
         let o = o.sanitized();
         let (w, h) = (src.width as f32, src.height as f32);
         let (wof, hof) = (wo as f32, ho as f32);
@@ -655,7 +817,12 @@ mod tests {
         let s = (wof / wr).max(hof / hr) * o.zoom;
         let cx = wr / 2.0 + o.pan_x * ((wr - wof / s) / 2.0).max(0.0);
         let cy = hr / 2.0 + o.pan_y * ((hr - hof / s) / 2.0).max(0.0);
-        let mut out = Frame::new(wo, ho);
+        let at = |x: i32, y: i32, c: usize| {
+            let x = x.clamp(0, src.width as i32 - 1) as usize;
+            let y = y.clamp(0, src.height as i32 - 1) as usize;
+            src.data[(y * src.width as usize + x) * 4 + c] as f32
+        };
+        let mut out = Vec::new();
         for y in 0..ho {
             let ry = cy + (y as f32 + 0.5 - hof / 2.0) / s;
             for x in 0..wo {
@@ -666,16 +833,91 @@ mod tests {
                     Rotation::R180 => (w - rx, h - ry),
                     Rotation::R270 => (w - ry, rx),
                 };
-                let sx = if o.flip_h { w - fx } else { fx };
-                let sy = if o.flip_v { h - fy } else { fy };
-                let ix = (sx.floor().max(0.0) as usize).min(src.width as usize - 1);
-                let iy = (sy.floor().max(0.0) as usize).min(src.height as usize - 1);
-                let si = (iy * src.width as usize + ix) * 4;
-                let di = ((y * wo + x) * 4) as usize;
-                out.data[di..di + 4].copy_from_slice(&src.data[si..si + 4]);
-                out.data[di + 3] = 255;
+                let sx = (if o.flip_h { w - fx } else { fx }) - 0.5;
+                let sy = (if o.flip_v { h - fy } else { fy }) - 0.5;
+                let (ix, iy) = (sx.floor() as i32, sy.floor() as i32);
+                let (tx, ty) = (sx - sx.floor(), sy - sy.floor());
+                for c in 0..3 {
+                    let top = at(ix, iy, c) * (1.0 - tx) + at(ix + 1, iy, c) * tx;
+                    let bottom = at(ix, iy + 1, c) * (1.0 - tx) + at(ix + 1, iy + 1, c) * tx;
+                    out.push(top * (1.0 - ty) + bottom * ty);
+                }
+                out.push(255.0);
             }
         }
         out
+    }
+
+    /// A picture with every colour channel changing, including odd edges.
+    fn busy_frame(w: u32, h: u32) -> Frame {
+        let mut f = Frame::new(w, h);
+        let mut s = 0x1234_5678u32;
+        for b in f.data.iter_mut() {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            *b = s as u8;
+        }
+        f
+    }
+
+    #[test]
+    fn every_orientation_matches_the_reference() {
+        let src = busy_frame(16, 12);
+        for rot in [Rotation::R0, Rotation::R90, Rotation::R180, Rotation::R270] {
+            for (fh, fv) in [(false, false), (true, false), (false, true), (true, true)] {
+                for (zoom, wo, ho) in [(1.7, 10, 6), (1.0, 16, 9), (3.3, 32, 24), (1.0, 5, 4)] {
+                    let ori = Orientation {
+                        flip_h: fh,
+                        flip_v: fv,
+                        rotation: rot,
+                        zoom,
+                        pan_x: 0.3,
+                        pan_y: -0.6,
+                    };
+                    let out = run(&src, ori, wo, ho);
+                    let want = reference(&src, &ori, wo, ho);
+                    for (i, (&got, want)) in out.data.iter().zip(want).enumerate() {
+                        assert!(
+                            (got as f32 - want).abs() <= 2.0,
+                            "{ori:?} {wo}x{ho} byte {i}: {got} instead of {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_tiny_pan_moves_the_picture_a_tiny_bit() {
+        // A soft ramp: a fraction of a pixel must show up as a small change,
+        // or a slowly gliding picture would shimmer.
+        let mut src = Frame::new(64, 36);
+        for (i, p) in src.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p.fill((i % 64 * 4) as u8);
+        }
+        let at = |dx: f32| {
+            let o = Orientation { zoom: 2.0, ..o() }.dragged((64, 36), (64, 36), dx, 0.0);
+            px(&run(&src, o, 64, 36), 32, 18) as i32
+        };
+        let steps: Vec<i32> = (0..=4).map(|i| at(-(i as f32) * 0.5)).collect();
+        assert!(
+            steps.windows(2).all(|w| (w[1] - w[0]) == 1),
+            "uneven steps {steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_one_pixel_wide_source_renders() {
+        let mut src = Frame::new(1, 1);
+        src.data = vec![10, 20, 30, 0];
+        let out = run(&src, Orientation { zoom: 3.0, ..o() }, 5, 3);
+        assert!(
+            out.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [10, 20, 30, 255])
+        );
     }
 }
