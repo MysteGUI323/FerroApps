@@ -18,7 +18,8 @@ thiserror = "2"
 totp-rs = { version = "5", features = ["otpauth", "zeroize"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 zeroize = { version = "1.9.2", features = ["serde"] }
-zip = "9.9.0"
+# Deflate only, in pure Rust: core is also built for Android.
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Argon2 is unusably slow unoptimised, which made the tests take half a minute.
 [profile.dev.package.argon2]

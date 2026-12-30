@@ -13,6 +13,8 @@ use std::path::Path;
 
 use serde_json::Value;
 use zeroize::Zeroizing;
+use zip::CompressionMethod;
+use zip::result::ZipError;
 
 use crate::entry::{Entry, wipe};
 
@@ -48,6 +50,8 @@ pub enum ImportError {
     Pgp,
     #[error("not a valid ZIP file")]
     BadZip,
+    #[error("the ZIP is password-protected or uses a compression Ferrokey can't read; unzip it and import data.json")]
+    Unsupported,
     #[error("couldn't unpack a file in the ZIP")]
     Unpack,
     #[error("a file in the ZIP unpacks to more than 256 MiB")]
@@ -65,7 +69,7 @@ pub enum ImportError {
 }
 
 /// Read an export. `name` is the file's name and only tells the format by its extension.
-/// `now` dates logins the export has no times for.
+/// `now` dates logins the export has no times for; their `modified` is 0, which `merge` fills in.
 pub fn parse(name: &str, bytes: &[u8], include_trash: bool, now: i64) -> Result<ImportReport, ImportError> {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
     match ext.as_str() {
@@ -80,17 +84,26 @@ pub fn parse(name: &str, bytes: &[u8], include_trash: bool, now: i64) -> Result<
 fn parse_zip(bytes: &[u8], include_trash: bool, now: i64) -> Result<ImportReport, ImportError> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| ImportError::BadZip)?;
     let names: Vec<String> = (0..zip.len())
-        .filter_map(|i| zip.by_index(i).ok().and_then(|f| f.name().ok().map(|n| n.to_string())))
+        .filter_map(|i| zip.by_index_raw(i).ok().and_then(|f| f.name().ok().map(|n| n.to_string())))
         .collect();
     let find = |ext: &str| names.iter().find(|n| n.to_lowercase().ends_with(ext));
+    let data_json =
+        names.iter().find(|n| n.rsplit(['/', '\\']).next().is_some_and(|f| f.eq_ignore_ascii_case("data.json")));
 
-    let (member, json) = match (find(".json"), find(".csv")) {
+    let (member, json) = match (data_json.or_else(|| find(".json")), find(".csv")) {
         (Some(n), _) => (n, true),
         (None, Some(n)) => (n, false),
         (None, None) if find(".pgp").is_some() => return Err(ImportError::Pgp),
         (None, None) => return Err(ImportError::NothingInZip),
     };
-    let file = zip.by_name(member).map_err(|_| ImportError::Unpack)?;
+    let file = zip.by_name(member).map_err(|e| match e {
+        ZipError::UnsupportedArchive(_) | ZipError::CompressionMethodNotSupported(_) => ImportError::Unsupported,
+        _ => ImportError::Unpack,
+    })?;
+    // An unknown method would only fail later, as a read error.
+    if !matches!(file.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
+        return Err(ImportError::Unsupported);
+    }
     let buf = read_capped(file, MAX_UNPACKED)?;
     if json { parse_json(&buf, include_trash, now) } else { parse_csv(&buf, now) }
 }
@@ -119,6 +132,16 @@ fn read_capped(mut reader: impl Read, cap: usize) -> Result<Zeroizing<Vec<u8>>, 
 
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Every non-empty string in `v`.
+fn texts<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(t) if !t.is_empty() => out.push(t),
+        Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+        Value::Object(o) => o.values().for_each(|v| texts(v, out)),
+        _ => {}
+    }
 }
 
 /// The parsed export, wiped when dropped.
@@ -159,7 +182,6 @@ fn parse_json(bytes: &[u8], include_trash: bool, now: i64) -> Result<ImportRepor
 
             let mut e = Entry::new(s(meta, "name"), now);
             e.group = vault_name.to_string();
-            e.notes = s(meta, "note").to_string();
             // Newer exports split username/email; older ones only have "username".
             e.username = first_nonempty(&[s(content, "itemUsername"), s(content, "username")]);
             e.email = s(content, "itemEmail").to_string();
@@ -171,22 +193,38 @@ fn parse_json(bytes: &[u8], include_trash: bool, now: i64) -> Result<ImportRepor
                 .map(|a| a.iter().filter_map(|u| u.as_str().map(String::from)).collect())
                 .unwrap_or_default();
 
-            // Custom fields (text / hidden / totp) go into the notes so nothing is lost.
-            if let Some(extra) = data.get("extraFields").and_then(Value::as_array) {
-                for f in extra {
-                    let name = s(f, "fieldName");
-                    let val = f.get("data").map(|d| s(d, "content")).unwrap_or("");
-                    if s(f, "type") == "totp" && e.totp.is_empty() {
-                        e.totp = val.to_string();
-                    } else if !val.is_empty() {
-                        if !e.notes.is_empty() {
-                            e.notes.push('\n');
-                        }
-                        for part in [name, ": ", val] {
-                            e.notes.push_str(part);
-                        }
+            // Custom fields go into the notes so nothing is lost. The first 2FA one may be the login's own.
+            let mut lines = Vec::new();
+            for f in data.get("extraFields").and_then(Value::as_array).into_iter().flatten() {
+                let name = s(f, "fieldName");
+                let value = &f["data"];
+                if s(f, "type") == "totp" {
+                    let seed = first_nonempty(&[s(value, "totpUri"), s(value, "content")]);
+                    if e.totp.is_empty() && !seed.is_empty() {
+                        e.totp = seed;
+                        continue;
                     }
                 }
+                // Other kinds, known or not: whatever text they hold.
+                let mut found = Vec::new();
+                texts(value, &mut found);
+                lines.extend(found.into_iter().map(|text| (name, text)));
+            }
+            // Sized up front: growing would leave unwiped copies behind.
+            let note = s(meta, "note");
+            let extra: usize = lines.iter().map(|(name, text)| name.len() + text.len() + 3).sum();
+            e.notes = String::with_capacity(note.len() + extra);
+            e.notes.push_str(note);
+            for (name, text) in lines {
+                if !e.notes.is_empty() {
+                    e.notes.push('\n');
+                }
+                for part in [name, ": ", text] {
+                    e.notes.push_str(part);
+                }
+            }
+            for _ in content.get("passkeys").and_then(Value::as_array).into_iter().flatten() {
+                rep.skip_type("passkey");
             }
             if e.title.is_empty() {
                 e.title = e.urls.first().cloned().unwrap_or_else(|| "(untitled)".into());
@@ -194,9 +232,7 @@ fn parse_json(bytes: &[u8], include_trash: bool, now: i64) -> Result<ImportRepor
             if let Some(t) = item.get("createTime").and_then(Value::as_i64) {
                 e.created = t;
             }
-            if let Some(t) = item.get("modifyTime").and_then(Value::as_i64) {
-                e.modified = t;
-            }
+            e.modified = item.get("modifyTime").and_then(Value::as_i64).unwrap_or(0);
             e.source = Some(format!("protonpass:{share_id}:{}", s(item, "itemId")));
             rep.entries.push(e);
         }
@@ -257,9 +293,7 @@ fn parse_csv(bytes: &[u8], now: i64) -> Result<ImportReport, ImportError> {
         if let Ok(t) = get(c_ctime).parse() {
             e.created = t;
         }
-        if let Ok(t) = get(c_mtime).parse() {
-            e.modified = t;
-        }
+        e.modified = get(c_mtime).parse().unwrap_or(0);
         e.source = Some(format!("protonpass-csv:{}/{}/{}", e.group, e.title, e.login_name()));
         rep.entries.push(e);
     }
@@ -331,8 +365,8 @@ mod tests {
         let r = parse("data.json", SAMPLE_JSON.as_bytes(), false, 99).unwrap();
         check_sample(&r);
         assert_eq!((r.entries[0].created, r.entries[0].modified), (1700000000, 1700000500));
-        // No times in the export: the time of the import.
-        assert_eq!((r.entries[1].created, r.entries[1].modified), (99, 99));
+        // No times in the export: created now, and 0 = not known to be newer than anything.
+        assert_eq!((r.entries[1].created, r.entries[1].modified), (99, 0));
     }
 
     #[test]
@@ -359,6 +393,76 @@ mod tests {
         let e = fails("a.zip", &zip_of(&[("hunter2.txt", "x")]));
         assert!(e.contains("no data.json or CSV") && !e.contains("hunter2"), "{e}");
         assert_eq!(fails("a.zip", b"hunter2"), "not a valid ZIP file");
+    }
+
+    #[test]
+    fn data_json_is_picked_over_other_files() {
+        let other = r#"{"vaults": {}}"#;
+        let zip = zip_of(&[("a.csv", "name,password\nA,pw\n"), ("manifest.json", other), ("x/Data.json", SAMPLE_JSON)]);
+        check_sample(&parse("a.zip", &zip, false, 0).unwrap());
+        let zip = zip_of(&[("a.csv", "name,password\nA,pw\n"), ("export.json", SAMPLE_JSON)]);
+        check_sample(&parse("a.zip", &zip, false, 0).unwrap());
+    }
+
+    /// A ZIP of one stored file, with the flags and compression method then overwritten.
+    fn patched_zip(flags: u8, method: u8) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("data.json", options).unwrap();
+        zip.write_all(b"hunter2").unwrap();
+        let mut bytes = zip.finish().unwrap().into_inner();
+        // (signature, where the flags are; the method follows them)
+        for (sig, at) in [(b"PK\x03\x04", 6), (b"PK\x01\x02", 8)] {
+            let start = bytes.windows(4).position(|w| w == sig).unwrap();
+            bytes[start + at] |= flags;
+            bytes[start + at + 2] = method;
+        }
+        bytes
+    }
+
+    #[test]
+    fn zips_we_cannot_read_say_why() {
+        // Password protected, AES, bzip2, zstd.
+        for (flags, method) in [(1, 0), (1, 99), (0, 12), (0, 93)] {
+            let e = fails("a.zip", &patched_zip(flags, method));
+            assert!(e.contains("password-protected or uses a compression") && !e.contains("hunter2"), "{e}");
+        }
+    }
+
+    fn one_item(content: &str, extra: &str) -> ImportReport {
+        let json = format!(
+            r#"{{"vaults": {{"s": {{"name": "V", "items": [{{"itemId": "i", "data": {{"type": "login",
+               "metadata": {{"name": "A", "note": "my note"}}, "content": {content}, "extraFields": {extra}}}}}]}}}}}}"#
+        );
+        parse("data.json", json.as_bytes(), false, 0).unwrap()
+    }
+
+    #[test]
+    fn extra_fields_keep_every_secret() {
+        let extra = r#"[
+            {"fieldName": "2FA", "type": "totp", "data": {"totpUri": "SEEDONE"}},
+            {"fieldName": "Backup", "type": "totp", "data": {"totpUri": "SEEDTWO"}},
+            {"fieldName": "Older", "type": "totp", "data": {"content": "SEEDTHREE"}},
+            {"fieldName": "PIN", "type": "hidden", "data": {"content": "4321"}},
+            {"fieldName": "Since", "type": "timestamp", "data": {"timestamp": "2020-01-01"}},
+            {"fieldName": "Empty", "type": "text", "data": {"content": ""}}
+        ]"#;
+        let r = one_item("{}", extra);
+        let e = &r.entries[0];
+        assert_eq!(e.totp, "SEEDONE");
+        assert_eq!(e.notes, "my note\nBackup: SEEDTWO\nOlder: SEEDTHREE\nPIN: 4321\nSince: 2020-01-01");
+
+        // The login's own 2FA comes first.
+        let r = one_item(r#"{"totpUri": "MAIN"}"#, extra);
+        assert_eq!(r.entries[0].totp, "MAIN");
+        assert!(r.entries[0].notes.contains("2FA: SEEDONE"));
+    }
+
+    #[test]
+    fn passkeys_are_reported_as_left_behind() {
+        let r = one_item(r#"{"passkeys": [{"keyId": "a"}, {"keyId": "b"}]}"#, "[]");
+        assert_eq!((r.entries.len(), r.skipped_other), (1, vec![("passkey".to_string(), 2)]));
+        assert!(one_item(r#"{"passkeys": []}"#, "[]").skipped_other.is_empty());
     }
 
     #[test]
