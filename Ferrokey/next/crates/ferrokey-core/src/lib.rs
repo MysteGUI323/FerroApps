@@ -4,3 +4,4 @@ pub mod entry;
 pub mod password;
 pub mod sequence;
 pub mod totp;
+pub mod vault;
