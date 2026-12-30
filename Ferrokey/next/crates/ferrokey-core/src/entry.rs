@@ -45,7 +45,7 @@ impl Drop for Extra {
 }
 
 /// Wipe every string inside a JSON value.
-fn wipe(v: &mut Value) {
+pub(crate) fn wipe(v: &mut Value) {
     match v {
         Value::String(s) => s.zeroize(),
         Value::Array(a) => a.iter_mut().for_each(wipe),

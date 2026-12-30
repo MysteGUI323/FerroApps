@@ -2,6 +2,7 @@
 
 pub mod edit;
 pub mod entry;
+pub mod import;
 pub mod merge;
 pub mod password;
 pub mod sequence;
