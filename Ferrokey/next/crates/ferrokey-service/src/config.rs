@@ -80,8 +80,9 @@ pub enum VaultPathError {
     #[error("can't tell where {0} leads: {1}")]
     Unknown(PathBuf, io::Error),
     #[error(
-        "the settings in {0} couldn't be read, so the vault may be somewhere else. Repair config.json (a copy may be \
-         in config.json.damaged) or, to start fresh, delete the damaged file; then restart Ferrokey"
+        "the settings in {0} couldn't be read, so the vault may be somewhere else. Restart Ferrokey first: the file may \
+         only have been in use. If that doesn't help, repair config.json (config.json.damaged, or one with a number \
+         after it, may be a copy) or, to start fresh, delete the damaged files; then restart Ferrokey again"
     )]
     SettingsLost(PathBuf),
 }
@@ -97,8 +98,9 @@ impl Config {
         }
     }
 
-    /// A damaged file is first renamed to config.json.damaged. An error, and nothing written, if the file can't be
-    /// read now, or if it couldn't when it was loaded but is fine after all.
+    /// A damaged file is first renamed to config.json.damaged, or config.json.damaged-2 and so on if that's taken.
+    /// An error, and nothing written, if the file can't be read now, or if it couldn't when it was loaded but is
+    /// fine after all.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         let path = dir.join("config.json");
         refuse_real(&path).map_err(io::Error::other)?;
@@ -114,7 +116,7 @@ impl Config {
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                fs::rename(&path, dir.join(DAMAGED)).map_err(naming(&path))?
+                fs::rename(&path, unused_name(dir)?).map_err(naming(&path))?
             }
             Err(e) => return Err(naming(&path)(e)),
         }
@@ -129,12 +131,41 @@ impl Config {
         let path = self.vault_path.clone().unwrap_or_else(|| dir.join("vault.fkv"));
         refuse_real(&path)?;
         // Lost settings may have said the vault is elsewhere. Without this, a new, empty one would be offered here.
-        let lost = || self.unread.0.load(Ordering::Relaxed) || !matches!(dir.join(DAMAGED).try_exists(), Ok(false));
+        let lost = || self.unread.0.load(Ordering::Relaxed) || !matches!(any_put_aside(dir), Ok(false));
         if self.vault_path.is_none() && !matches!(path.try_exists(), Ok(true)) && lost() {
             return Err(VaultPathError::SettingsLost(dir.into()));
         }
         Ok(path)
     }
+}
+
+/// Where to put a damaged file. An earlier one stays: it may be the only one that says where the vault is.
+fn unused_name(dir: &Path) -> io::Result<PathBuf> {
+    let mut path = dir.join(DAMAGED);
+    for n in 2.. {
+        match path.symlink_metadata() {
+            Ok(_) => path = dir.join(format!("{DAMAGED}-{n}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(naming(&path)(e)),
+        }
+    }
+    Ok(path)
+}
+
+/// Is there a file `unused_name` gave a name to?
+fn any_put_aside(dir: &Path) -> io::Result<bool> {
+    let files = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        files => files?,
+    };
+    for file in files {
+        let name = file?.file_name().to_string_lossy().to_lowercase();
+        let number = name.strip_prefix(DAMAGED).map(|rest| rest.strip_prefix('-').unwrap_or(rest));
+        if number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// None = there's no file. `InvalidData` = it can be read, but it's damaged.
@@ -289,6 +320,31 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_file_put_aside_earlier_is_never_replaced() {
+        // The earlier one may be the only one that says where the vault is.
+        let first = r#"{"vault_path":"D:\\mine.fkv","lock_min"#;
+        let dir = with_file(first);
+        Config::load(dir.path()).save(dir.path()).unwrap();
+        for bad in ["second", "third"] {
+            fs::write(dir.path().join("config.json"), bad).unwrap();
+            Config::load(dir.path()).save(dir.path()).unwrap();
+        }
+        let all = ["config.json", "config.json.damaged", "config.json.damaged-2", "config.json.damaged-3"];
+        assert_eq!(names(&dir), all);
+        assert_eq!(all[1..].iter().map(|n| read(&dir, n)).collect::<Vec<_>>(), [first, "second", "third"]);
+
+        // Any of them still says the settings were lost, and only once all are gone is a new vault offered.
+        let lost = || Config::load(dir.path()).vault_path(dir.path()).is_err();
+        for name in ["config.json.damaged", "config.json.damaged-3", "config.json.damaged-2"] {
+            assert!(lost(), "before deleting {name}");
+            fs::remove_file(dir.path().join(name)).unwrap();
+        }
+        // Not one of ours.
+        fs::write(dir.path().join("config.json.damaged-notes"), "").unwrap();
+        assert!(!lost());
+    }
+
+    #[test]
     fn settings_that_were_unreadable_at_start_are_never_replaced() {
         let good = r#"{"lock_minutes":3}"#;
         let dir = with_file(good);
@@ -351,6 +407,8 @@ mod tests {
             Err(e @ VaultPathError::SettingsLost(_)) => {
                 let e = e.to_string();
                 assert!(e.contains("config.json.damaged") && e.contains("somewhere else"), "{e}");
+                // The file may be fine and have been in use for a moment, so nothing is to be deleted before that.
+                assert!(e.find("Restart Ferrokey first").unwrap() < e.find("delete").unwrap(), "{e}");
                 true
             }
             _ => false,
@@ -391,9 +449,10 @@ mod tests {
 
         // The damaged file can't be put aside: it stays where it is.
         let dir = with_file("damaged");
-        fs::create_dir(dir.path().join("config.json.damaged")).unwrap();
-        fs::write(dir.path().join("config.json.damaged").join("x"), "").unwrap();
+        const FILE_SHARE_READ: u32 = 1; // but not renaming
+        let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(dir.path().join("config.json"));
         assert!(Config::load(dir.path()).save(dir.path()).is_err());
+        drop(held.unwrap());
         assert_eq!(read(&dir, "config.json"), "damaged");
         assert!(!dir.path().join("config.tmp").exists());
     }
