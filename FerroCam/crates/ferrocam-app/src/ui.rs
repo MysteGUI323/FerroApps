@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use ferrocam_core::{CameraInfo, Frame, Orientation, Rotation, Settings};
+use ferrocam_core::{CameraInfo, Frame, Look, Orientation, Rotation, Settings, Shot, Tone};
 
 use crate::capture::{CameraStatus, Capture, Demand, FrameSink, Target, list_cameras};
-use crate::pipeline::{Outputs, Want, process};
+use crate::follow::Follower;
+use crate::pipeline::{Improver, Outputs, Want, process};
 use crate::recorder::{Recorder, videos_dir};
 use crate::vcam_link::VcamLink;
 
@@ -20,6 +21,10 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 pub struct Latest {
     pub full: Arc<Frame>,
     pub seq: u64,
+    /// How it was framed (zoom and pan move by themselves while following).
+    pub view: Orientation,
+    /// Whether a face is being followed.
+    pub has_face: bool,
 }
 
 /// A recording in progress.
@@ -39,6 +44,8 @@ pub struct Shared {
     pub record_note: Arc<Mutex<Option<String>>>,
     /// Recordings being finished on background threads.
     finishing: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Why "Follow my face" can't find faces, if it can't.
+    pub face_problem: Arc<Mutex<Option<String>>>,
     /// Whether the window is showing (not hidden in the tray).
     pub visible: AtomicBool,
     /// The link to the FerroCam virtual camera.
@@ -58,6 +65,7 @@ impl Shared {
             recording: Mutex::new(None),
             record_note: Arc::new(Mutex::new(None)),
             finishing: Mutex::new(Vec::new()),
+            face_problem: Arc::new(Mutex::new(None)),
             visible: AtomicBool::new(visible),
             vcam: Mutex::new(vcam),
         }
@@ -181,7 +189,10 @@ fn finish_message(done: Recording, why: Ended) -> String {
 fn frame_sink(shared: Arc<Shared>) -> FrameSink {
     let mut outputs = Outputs::new();
     let mut seq = 0u64;
-    Box::new(move |frame: &Frame| {
+    let mut improver = Improver::default();
+    let mut follower = Follower::new(shared.face_problem.clone());
+    let clock = Instant::now();
+    Box::new(move |frame: &mut Frame| {
         let visible = shared.visible.load(Ordering::Relaxed);
         let recording = shared.recording.lock().is_ok_and(|r| r.is_some());
         let mut link = shared.vcam.lock().ok();
@@ -190,13 +201,28 @@ fn frame_sink(shared: Arc<Shared>) -> FrameSink {
             full: visible || recording,
             vcam: watched,
         };
-        // Only the orientation; no clone of the whole Settings per frame.
-        let orientation = shared
+        // Only what shapes the picture; no clone of the whole Settings per frame.
+        let (mut look, follow, shot, clean_up, auto_light) = shared
             .settings
             .lock()
-            .map(|s| s.orientation)
+            .map(|s| {
+                let look = Look {
+                    orientation: s.orientation,
+                    tone: s.tone,
+                    aim: None,
+                };
+                (look, s.follow_face, s.shot, s.clean_up, s.auto_light)
+            })
             .unwrap_or_default();
-        if let Some(v) = process(frame, &orientation, want, &mut outputs)
+        if want.full || want.vcam {
+            improver.improve(frame, clean_up, auto_light, clock.elapsed());
+        }
+        if !follow {
+            follower.stop();
+        } else if want.full || want.vcam {
+            look.aim = Some(follower.aim(frame, &look.orientation, shot, clock.elapsed()));
+        }
+        if let Some(v) = process(frame, &look, want, &mut outputs)
             && let Some(l) = link.as_mut()
         {
             l.send(v);
@@ -207,15 +233,19 @@ fn frame_sink(shared: Arc<Shared>) -> FrameSink {
         }
         if visible {
             seq += 1;
+            let size = (frame.width, frame.height);
             let latest = Latest {
                 full: outputs.publish(),
                 seq,
+                view: look.orientation_for(size, size),
+                has_face: follower.has_face(),
             };
             if let Ok(mut l) = shared.latest.lock() {
                 *l = Some(latest);
             }
             if let Some(ctx) = shared.ctx.get() {
-                ctx.request_repaint();
+                // A plain request_repaint() draws the window twice per request.
+                ctx.request_repaint_after(Duration::from_millis(1));
             }
         }
     })
@@ -238,6 +268,18 @@ fn save_due(dirty_since: Option<Instant>, now: Instant, force: bool) -> bool {
 fn screen_to_output(delta: egui::Vec2, scale: f32, mirror: bool) -> (f32, f32) {
     let dx = delta.x / scale;
     (if mirror { -dx } else { dx }, delta.y / scale)
+}
+
+/// The framing the mouse starts from: while following, what is on screen, so
+/// the picture doesn't jump when the user takes over.
+fn on_screen(s: &Settings, shown: Orientation) -> Orientation {
+    if s.follow_face { shown } else { s.orientation }
+}
+
+/// The user framed the picture by hand, which ends following.
+fn frame_by_hand(s: &mut Settings, o: Orientation) {
+    s.orientation = o;
+    s.follow_face = false;
 }
 
 /// OBS-style framing on the preview: drag to move the picture, scroll to zoom
@@ -288,6 +330,48 @@ fn frame_with_mouse(
     (next != o).then_some(next)
 }
 
+/// Three slots for favourite framings: a click fills an empty slot or goes
+/// back to a filled one; right-click replaces or clears it.
+fn saved_views(ui: &mut egui::Ui, s: &mut Settings) {
+    let now = s.saved_view();
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.label("Views");
+        for (i, slot) in s.views.slots().into_iter().enumerate() {
+            let n = i + 1;
+            let Some(view) = *slot else {
+                if ui
+                    .button("+")
+                    .on_hover_text(format!("Save this framing as view {n}"))
+                    .clicked()
+                {
+                    *slot = Some(now);
+                }
+                continue;
+            };
+            let button = ui
+                .selectable_label(view == now, format!(" {n} "))
+                .on_hover_text("Click to use. Right-click to replace or clear.");
+            if button.clicked() {
+                chosen = Some(view);
+            }
+            button.context_menu(|ui| {
+                if ui.button("Replace with this framing").clicked() {
+                    *slot = Some(now);
+                    ui.close();
+                }
+                if ui.button("Clear").clicked() {
+                    *slot = None;
+                    ui.close();
+                }
+            });
+        }
+    });
+    if let Some(v) = chosen {
+        s.use_view(v);
+    }
+}
+
 /// BGRA to egui's RGBA in one pass.
 fn to_color_image(f: &Frame) -> egui::ColorImage {
     let pixels = f
@@ -318,9 +402,12 @@ pub struct FerroCamApp {
     selected: Option<usize>,
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
+    /// How the picture on screen was framed.
+    shown_view: Orientation,
+    has_face: bool,
     dirty_since: Option<Instant>,
     note: Option<(String, Instant)>,
-    _tray: Option<tray_icon::TrayIcon>,
+    tray: Option<crate::tray::Tray>,
     /// Until when a window started with --tray keeps being re-hidden.
     hide_until: Option<Instant>,
     hwnd: Option<isize>,
@@ -368,6 +455,8 @@ impl FerroCamApp {
             selected: None,
             texture: None,
             shown_seq: 0,
+            shown_view: Orientation::default(),
+            has_face: false,
             dirty_since: None,
             note: None,
             // Without a tray icon there would be no way back, so stay visible.
@@ -375,7 +464,7 @@ impl FerroCamApp {
                 .then(|| Instant::now() + Duration::from_secs(2)),
             hwnd,
             demand,
-            _tray: tray,
+            tray,
         }
     }
 
@@ -461,9 +550,32 @@ impl FerroCamApp {
             }
         });
         ui.add_space(6.0);
-        ui.add(egui::Slider::new(&mut s.orientation.zoom, 1.0..=8.0).text("Zoom"));
-        let can_pan = s.orientation.zoom > 1.0
-            || matches!(s.orientation.rotation, Rotation::R90 | Rotation::R270);
+        ui.checkbox(&mut s.follow_face, "Follow my face")
+            .on_hover_text("Zooms in and keeps your face centred, in Discord and recordings too.");
+        if s.follow_face {
+            ui.horizontal(|ui| {
+                for shot in Shot::ALL {
+                    ui.selectable_value(&mut s.shot, shot, shot.name());
+                }
+            });
+            let problem = self.shared.face_problem.lock().ok().and_then(|p| p.clone());
+            let state = match problem {
+                Some(p) => p,
+                None if self.has_face => "Following you".into(),
+                None => "Looking for your face…".into(),
+            };
+            ui.weak(state);
+        }
+        ui.add_space(6.0);
+        // While following, zoom and pan move by themselves.
+        let by_hand = !s.follow_face;
+        ui.add_enabled(
+            by_hand,
+            egui::Slider::new(&mut s.orientation.zoom, 1.0..=8.0).text("Zoom"),
+        );
+        let can_pan = by_hand
+            && (s.orientation.zoom > 1.0
+                || matches!(s.orientation.rotation, Rotation::R90 | Rotation::R270));
         ui.add_enabled(
             can_pan,
             egui::Slider::new(&mut s.orientation.pan_x, -1.0..=1.0).text("Pan X"),
@@ -473,8 +585,25 @@ impl FerroCamApp {
             egui::Slider::new(&mut s.orientation.pan_y, -1.0..=1.0).text("Pan Y"),
         );
         ui.add_space(6.0);
-        if ui.button("Reset").clicked() {
+        saved_views(ui, &mut s);
+        ui.add_space(6.0);
+        ui.checkbox(&mut s.clean_up, "Clean up picture")
+            .on_hover_text("Smooths away the webcam's blocky squares and blotches.");
+        ui.checkbox(&mut s.auto_light, "Auto light")
+            .on_hover_text("Lifts shadows and restores contrast.");
+        ui.add(egui::Slider::new(&mut s.tone.brightness, -1.0..=1.0).text("Brightness"));
+        ui.add(egui::Slider::new(&mut s.tone.contrast, -1.0..=1.0).text("Contrast"));
+        ui.add_space(6.0);
+        if ui
+            .button("Reset")
+            .on_hover_text("Back to the plain webcam picture. Saved views stay.")
+            .clicked()
+        {
             s.orientation = Orientation::default();
+            s.follow_face = false;
+            s.tone = Tone::default();
+            s.clean_up = false;
+            s.auto_light = false;
         }
         self.edit_settings(|cur| *cur = s);
 
@@ -587,6 +716,8 @@ impl FerroCamApp {
     fn preview(&mut self, ui: &mut egui::Ui) {
         if let Some(l) = self.latest().filter(|l| l.seq != self.shown_seq) {
             self.shown_seq = l.seq;
+            self.shown_view = l.view;
+            self.has_face = l.has_face;
             let image = to_color_image(&l.full);
             match &mut self.texture {
                 Some(t) => t.set(image, egui::TextureOptions::LINEAR),
@@ -623,20 +754,14 @@ impl FerroCamApp {
                     .uv(preview_uv(mirror))
                     .sense(egui::Sense::click_and_drag()),
                 );
-                framed = frame_with_mouse(
-                    ui,
-                    &response,
-                    settings.orientation,
-                    (w as u32, h as u32),
-                    scale,
-                    mirror,
-                );
+                let from = on_screen(&settings, self.shown_view);
+                framed = frame_with_mouse(ui, &response, from, (w as u32, h as u32), scale, mirror);
             } else {
                 ui.label("Starting camera…");
             }
         });
         if let Some(o) = framed {
-            self.edit_settings(|cur| cur.orientation = o);
+            self.edit_settings(|cur| frame_by_hand(cur, o));
         }
     }
 }
@@ -664,7 +789,7 @@ impl eframe::App for FerroCamApp {
             }
         }
         // Closing the window hides it to the tray; Quit is in the tray menu.
-        if self._tray.is_some() && ui.ctx().input(|i| i.viewport().close_requested()) {
+        if self.tray.is_some() && ui.ctx().input(|i| i.viewport().close_requested()) {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ui.ctx()
@@ -681,7 +806,12 @@ impl eframe::App for FerroCamApp {
         self.sync_camera();
         egui::Panel::left("controls")
             .resizable(false)
-            .show(ui, |ui| self.controls(ui));
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
+            });
+        if let Some(t) = &self.tray {
+            t.show_following(self.shared.settings().follow_face);
+        }
         egui::CentralPanel::default().show(ui, |ui| self.preview(ui));
         self.save_if_due(false);
         ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -778,7 +908,7 @@ mod tests {
         s.settings.lock().unwrap().orientation.flip_h = true;
         let mut sink = frame_sink(s.clone());
         for _ in 0..3 {
-            sink(&frame_4x2());
+            sink(&mut frame_4x2());
         }
         let l = s.latest.lock().unwrap().clone().expect("nothing published");
         assert_eq!(l.seq, 3);
@@ -796,7 +926,7 @@ mod tests {
         let seen = start_fake_recording(&s, 4, 2);
         let mut sink = frame_sink(s.clone());
         for _ in 0..3 {
-            sink(&frame_4x2());
+            sink(&mut frame_4x2());
         }
         assert!(s.latest.lock().unwrap().is_none(), "published while hidden");
         assert!(s.stop_recording().unwrap().starts_with("Saved"));
@@ -816,7 +946,7 @@ mod tests {
         let s = Arc::new(shared());
         s.visible.store(false, Ordering::Relaxed);
         let mut sink = frame_sink(s.clone());
-        sink(&frame_4x2());
+        sink(&mut frame_4x2());
         assert!(s.latest.lock().unwrap().is_none());
     }
 
@@ -963,5 +1093,126 @@ mod tests {
             preview_uv(false),
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
         );
+    }
+
+    /// Runs a piece of the window without a screen, one list of events per frame.
+    fn drive(frames: Vec<Vec<egui::Event>>, mut content: impl FnMut(&mut egui::Ui)) {
+        let ctx = egui::Context::default();
+        for (i, events) in frames.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(i as f64 / 30.0),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, &mut content);
+            out.textures_delta.clear(); // nothing is drawn
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click(x: f32, y: f32) -> Vec<Vec<egui::Event>> {
+        let pos = egui::pos2(x, y);
+        vec![
+            vec![],
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(pos, true)],
+            vec![button(pos, false)],
+            vec![],
+        ]
+    }
+
+    #[test]
+    fn a_saved_view_is_kept_and_used_with_a_click() {
+        let mut s = Settings::default();
+        s.orientation.zoom = 2.5;
+        s.follow_face = true;
+        s.shot = Shot::Close;
+        let saved = s.saved_view();
+        // Click along the row until the first button is hit.
+        let x = (0..300)
+            .step_by(6)
+            .map(|x| x as f32)
+            .find(|&x| {
+                drive(click(x, 10.0), |ui| saved_views(ui, &mut s));
+                s.views.one.is_some()
+            })
+            .expect("a button saves the view");
+        assert_eq!(s.views.one, Some(saved));
+
+        s.use_view(Settings::default().saved_view());
+        drive(click(x, 10.0), |ui| saved_views(ui, &mut s));
+        assert_eq!(s.saved_view(), saved, "the same button brings it back");
+        assert_eq!(s.views.one, Some(saved), "using a view doesn't change it");
+        assert_eq!((s.views.two, s.views.three), (None, None));
+    }
+
+    #[test]
+    fn dragging_takes_over_from_following_without_a_jump() {
+        let own = Orientation {
+            zoom: 4.0,
+            pan_x: -1.0,
+            ..Orientation::default()
+        };
+        let shown = Orientation {
+            zoom: 2.0,
+            pan_x: 0.25,
+            ..Orientation::default()
+        };
+        let mut s = Settings {
+            follow_face: true,
+            orientation: own,
+            ..Settings::default()
+        };
+        assert_eq!(on_screen(&s, shown), shown);
+        let at = |x: f32| egui::pos2(x, 100.0);
+        let events = vec![
+            vec![],
+            vec![egui::Event::PointerMoved(at(150.0))],
+            vec![button(at(150.0), true)],
+            vec![egui::Event::PointerMoved(at(170.0))],
+            vec![egui::Event::PointerMoved(at(180.0))],
+            vec![button(at(180.0), false)],
+        ];
+        drive(events, |ui| {
+            let r = ui.allocate_response(egui::vec2(320.0, 180.0), egui::Sense::click_and_drag());
+            let from = on_screen(&s, shown);
+            if let Some(o) = frame_with_mouse(ui, &r, from, (320, 180), 1.0, false) {
+                frame_by_hand(&mut s, o);
+            }
+        });
+        assert!(!s.follow_face, "dragging ends following");
+        assert_eq!(s.orientation.zoom, 2.0, "carries on from what is on screen");
+        // At 2x, 320 pixels can move 160 each way; the drag was 30.
+        let want = 0.25 - 30.0 / 160.0;
+        assert!(
+            (s.orientation.pan_x - want).abs() < 0.01,
+            "{:?}",
+            s.orientation
+        );
+    }
+
+    #[test]
+    fn unticking_follow_brings_back_the_users_own_framing() {
+        let own = Orientation {
+            zoom: 1.5,
+            ..Orientation::default()
+        };
+        let s = Settings {
+            orientation: own,
+            ..Settings::default()
+        };
+        assert_eq!(on_screen(&s, Orientation::default()), own);
     }
 }

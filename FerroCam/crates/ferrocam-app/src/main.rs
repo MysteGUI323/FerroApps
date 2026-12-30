@@ -3,6 +3,8 @@
 //! feeds Discord through the FerroCam virtual camera.
 
 mod capture;
+mod face;
+mod follow;
 mod install;
 mod photo;
 mod pipeline;

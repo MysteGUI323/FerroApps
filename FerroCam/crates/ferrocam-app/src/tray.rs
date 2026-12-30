@@ -123,20 +123,43 @@ pub fn hide_window(hwnd: isize) {
     }
 }
 
+/// The tray icon, and the menu item that mirrors the window's checkbox.
+pub struct Tray {
+    _icon: TrayIcon,
+    follow: CheckMenuItem,
+}
+
+impl Tray {
+    /// Keep the menu's tick in step with the window.
+    pub fn show_following(&self, on: bool) {
+        if self.follow.is_checked() != on {
+            self.follow.set_checked(on);
+        }
+    }
+}
+
 /// Create the tray icon and route its menu to the window and app.
 pub fn create(
     hwnd: isize,
     ctx: eframe::egui::Context,
     shared: Arc<Shared>,
     settings_path: PathBuf,
-) -> Option<TrayIcon> {
+) -> Option<Tray> {
     let show = MenuItem::new("Show FerroCam", true, None);
+    let following = shared.settings().follow_face;
+    let follow = CheckMenuItem::new("Follow my face", true, following, None);
     let enabled = is_start_with_windows(RUN_VALUE);
     let autostart = CheckMenuItem::new("Start with Windows", true, enabled, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&show, &autostart, &PredefinedMenuItem::separator(), &quit])
-        .ok()?;
+    menu.append_items(&[
+        &show,
+        &follow,
+        &autostart,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ])
+    .ok()?;
     let (rgba, size) = icon_rgba();
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -147,6 +170,7 @@ pub fn create(
 
     let (show_id, autostart_id, quit_id) =
         (show.id().clone(), autostart.id().clone(), quit.id().clone());
+    let follow_id = follow.id().clone();
     let autostart_on = AtomicBool::new(enabled);
     let menu_ctx = ctx.clone();
     let click_shared = shared.clone();
@@ -154,6 +178,12 @@ pub fn create(
         if e.id == show_id {
             shared.visible.store(true, Ordering::Relaxed);
             show_window(hwnd, &menu_ctx);
+        } else if e.id == follow_id {
+            if let Ok(mut s) = shared.settings.lock() {
+                s.follow_face = !s.follow_face;
+            }
+            let _ = shared.settings().save(&settings_path);
+            menu_ctx.request_repaint();
         } else if e.id == autostart_id {
             let on = !autostart_on.load(Ordering::Relaxed);
             if set_start_with_windows(on, RUN_VALUE).is_ok() {
@@ -180,7 +210,10 @@ pub fn create(
             show_window(hwnd, &ctx);
         }
     }));
-    Some(tray)
+    Some(Tray {
+        _icon: tray,
+        follow,
+    })
 }
 
 #[cfg(test)]

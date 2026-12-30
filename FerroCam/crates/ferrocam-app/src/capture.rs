@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ferrocam_core::pixel::{Nv12, nv12_to_bgra};
 use ferrocam_core::{CameraInfo, Frame, pick_default_camera};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
@@ -57,7 +58,7 @@ pub fn keep_running(
 }
 
 /// Receives each captured frame on the capture thread.
-pub type FrameSink = Box<dyn FnMut(&Frame) + Send>;
+pub type FrameSink = Box<dyn FnMut(&mut Frame) + Send>;
 
 /// An open camera: fills the frame it is given (resizing it if needed).
 /// The alpha byte of each pixel is undefined.
@@ -164,7 +165,7 @@ impl Capture {
                     match src.read_into(&mut frame) {
                         Ok(true) => {
                             set(&status2, CameraStatus::Running);
-                            sink(&frame);
+                            sink(&mut frame);
                         }
                         Ok(false) => {}
                         Err(e) => {
@@ -344,6 +345,48 @@ struct Reader {
     reader: IMFSourceReader,
     width: u32,
     height: u32,
+    /// Frames arrive as the camera's own NV12 and FerroCam converts them.
+    /// Otherwise Windows converts to RGB32, which costs far more CPU time.
+    nv12: bool,
+}
+
+/// Whether FerroCam converts this camera type itself: NV12 in HD, where its
+/// colours are known to match Windows' own conversion. (Windows reads levels
+/// as 16-235 whatever the camera's label says, so the label is ignored.)
+fn converts_itself(subtype: windows::core::GUID, height: u32, matrix: u32) -> bool {
+    let matrix = MFVideoTransferMatrix(matrix as i32);
+    subtype == MFVideoFormat_NV12
+        && height >= 720
+        && (matrix == MFVideoTransferMatrix_Unknown || matrix == MFVideoTransferMatrix_BT709)
+}
+
+/// Convert a locked NV12 buffer of `len` bytes from `start` whose picture
+/// begins at `scan0`. False if it doesn't hold a whole picture.
+///
+/// # Safety
+/// `start` must be readable for `len` bytes.
+unsafe fn convert_nv12(
+    start: *const u8,
+    len: usize,
+    scan0: *const u8,
+    pitch: i32,
+    frame: &mut Frame,
+) -> bool {
+    let offset = (scan0 as usize).wrapping_sub(start as usize);
+    if start.is_null() || pitch <= 0 || offset > len {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(scan0, len - offset) };
+    let pitch = pitch as usize;
+    let Some((luma, chroma)) = bytes.split_at_checked(pitch * frame.height as usize) else {
+        return false;
+    };
+    let src = Nv12 {
+        luma,
+        chroma,
+        pitch,
+    };
+    nv12_to_bgra(src, frame)
 }
 
 fn unpack(v: u64) -> (u32, u32) {
@@ -377,17 +420,26 @@ impl Reader {
                 modes.push((w, h, num, den));
                 types.push(t);
             }
+            let mut nv12 = false;
             if let Some(i) = best_mode(&modes) {
-                let _ = reader.SetCurrentMediaType(STREAM, None, &types[i]);
+                let t = &types[i];
+                let set = reader.SetCurrentMediaType(STREAM, None, t);
+                // Setting the camera's own type means no conversion by Windows.
+                nv12 = set.is_ok()
+                    && converts_itself(
+                        t.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default(),
+                        modes[i].1,
+                        t.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0),
+                    );
             }
-            let out = MFCreateMediaType()?;
-            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
-            reader.SetCurrentMediaType(STREAM, None, &out)?;
+            if !nv12 {
+                ask_for_rgb32(&reader)?;
+            }
             let mut r = Reader {
                 reader,
                 width: 0,
                 height: 0,
+                nv12,
             };
             r.refresh_size()?;
             Ok(r)
@@ -427,6 +479,16 @@ impl Reader {
         }
         unsafe {
             let buffer = sample.GetBufferByIndex(0)?;
+            if self.nv12 {
+                if read_nv12(&buffer, frame)? {
+                    return Ok(true);
+                }
+                // Not laid out as expected: let Windows convert from here on.
+                self.nv12 = false;
+                ask_for_rgb32(&self.reader)?;
+                self.refresh_size()?;
+                return Ok(false);
+            }
             if let Ok(b2) = buffer.cast::<IMF2DBuffer>() {
                 let (mut scan0, mut pitch) = (std::ptr::null_mut(), 0i32);
                 b2.Lock2D(&mut scan0, &mut pitch)?;
@@ -457,6 +519,43 @@ impl Reader {
     }
 }
 
+/// Have Windows convert the camera's frames to RGB32.
+fn ask_for_rgb32(reader: &IMFSourceReader) -> windows::core::Result<()> {
+    unsafe {
+        let out = MFCreateMediaType()?;
+        out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        reader.SetCurrentMediaType(STREAM, None, &out)
+    }
+}
+
+/// Convert an NV12 sample's buffer into `frame`; false if it holds no whole picture.
+fn read_nv12(buffer: &IMFMediaBuffer, frame: &mut Frame) -> windows::core::Result<bool> {
+    unsafe {
+        if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
+            let (mut scan0, mut start) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut pitch, mut len) = (0i32, 0u32);
+            b2.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scan0,
+                &mut pitch,
+                &mut start,
+                &mut len,
+            )?;
+            let ok = convert_nv12(start, len as usize, scan0, pitch, frame);
+            let _ = b2.Unlock2D();
+            Ok(ok)
+        } else {
+            let (mut data, mut len) = (std::ptr::null_mut(), 0u32);
+            buffer.Lock(&mut data, None, Some(&mut len))?;
+            let pitch = frame.width as i32;
+            let ok = convert_nv12(data, len as usize, data, pitch, frame);
+            let _ = buffer.Unlock();
+            Ok(ok)
+        }
+    }
+}
+
 impl Source for Reader {
     fn read_into(&mut self, f: &mut Frame) -> windows::core::Result<bool> {
         self.read_frame(f)
@@ -475,7 +574,7 @@ mod tests {
     fn no_demand_pauses_without_opening() {
         let cap = Capture::start(
             Target::Exact("not-a-real-device".into()),
-            Box::new(|_: &Frame| {}),
+            Box::new(|_: &mut Frame| {}),
             Arc::new(|| false),
         );
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -524,7 +623,7 @@ mod tests {
         // Opening never fails up front: the thread retries and reports status.
         let cap = Capture::start(
             Target::Exact("not-a-real-device".into()),
-            Box::new(|_: &Frame| {}),
+            Box::new(|_: &mut Frame| {}),
             always(),
         );
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -543,7 +642,7 @@ mod tests {
     fn dropping_a_retrying_capture_returns_promptly() {
         let cap = Capture::start(
             Target::Exact("not-a-real-device".into()),
-            Box::new(|_: &Frame| {}),
+            Box::new(|_: &mut Frame| {}),
             always(),
         );
         std::thread::sleep(Duration::from_millis(200));
@@ -637,7 +736,7 @@ mod tests {
         let resizes = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let cap = Capture::start_with(
             Target::Exact("fake".into()),
-            Box::new(move |f: &Frame| f2.lock().unwrap().push(f.data[0])),
+            Box::new(move |f: &mut Frame| f2.lock().unwrap().push(f.data[0])),
             always(),
             fake_opener_counting(
                 opens,
@@ -670,7 +769,7 @@ mod tests {
         let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let _cap = Capture::start_with(
             Target::Exact("fake".into()),
-            Box::new(move |_: &Frame| {
+            Box::new(move |_: &mut Frame| {
                 f2.fetch_add(1, Ordering::Relaxed);
             }),
             always(),
@@ -696,7 +795,7 @@ mod tests {
         };
         let cap = Capture::start_with(
             Target::Exact("fake".into()),
-            Box::new(|_: &Frame| {}),
+            Box::new(|_: &mut Frame| {}),
             Arc::new(move || w2.load(Ordering::Relaxed)),
             fake_opener(opens, false, dropped.clone()),
             timing,
@@ -721,7 +820,7 @@ mod tests {
         let opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let cap = Capture::start_with(
             Target::Exact("fake".into()),
-            Box::new(|_: &Frame| {}),
+            Box::new(|_: &mut Frame| {}),
             Arc::new(|| false),
             fake_opener(opens.clone(), false, Arc::new(AtomicBool::new(false))),
             FAST,
@@ -742,7 +841,7 @@ mod tests {
         let c2 = calls.clone();
         let cap = Capture::start_with(
             Target::Exact("fake".into()),
-            Box::new(|_: &Frame| {}),
+            Box::new(|_: &mut Frame| {}),
             always(),
             Box::new(move |_| {
                 c2.lock().unwrap().push(Instant::now());
@@ -809,5 +908,30 @@ mod tests {
     #[test]
     fn list_cameras_does_not_fail() {
         assert!(list_cameras().is_ok());
+    }
+
+    #[test]
+    fn only_hd_nv12_skips_windows_conversion() {
+        assert!(converts_itself(MFVideoFormat_NV12, 720, 1));
+        assert!(converts_itself(MFVideoFormat_NV12, 1080, 0));
+        assert!(!converts_itself(MFVideoFormat_NV12, 480, 0));
+        assert!(
+            !converts_itself(MFVideoFormat_NV12, 720, 2),
+            "older colours"
+        );
+        assert!(!converts_itself(MFVideoFormat_MJPG, 720, 1));
+    }
+
+    #[test]
+    fn a_camera_buffer_shorter_than_the_picture_is_a_gap() {
+        let bytes = [128u8; 8 * 4 * 3 / 2];
+        let mut f = Frame::new(8, 4);
+        let mut convert = |len: usize, pitch: i32| unsafe {
+            convert_nv12(bytes.as_ptr(), len, bytes.as_ptr(), pitch, &mut f)
+        };
+        assert!(convert(bytes.len(), 8));
+        assert!(!convert(bytes.len() - 1, 8));
+        assert!(!convert(20, 8));
+        assert!(!convert(bytes.len(), -8), "bottom-up pictures aren't NV12");
     }
 }
