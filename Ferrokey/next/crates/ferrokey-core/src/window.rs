@@ -1,0 +1,347 @@
+//! Which logins belong to the window that is in focus.
+
+use regex::RegexBuilder;
+use uuid::Uuid;
+
+use crate::entry::{Entry, MatchRule};
+use crate::site::entry_host;
+
+/// Programs that show every site, so linking one to a login would offer it everywhere.
+const BROWSERS: [&str; 9] = [
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "opera_gx.exe",
+    "vivaldi.exe",
+    "zen.exe",
+    "librewolf.exe",
+];
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowInfo {
+    pub title: String,
+    /// Full path of the process executable, e.g. C:\...\Discord.exe
+    pub exe_path: String,
+}
+
+impl WindowInfo {
+    pub fn exe_name(&self) -> &str {
+        self.exe_path.rsplit(['\\', '/']).next().unwrap_or(&self.exe_path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Candidate {
+    pub id: Uuid,
+    pub score: u32,
+    /// True when an explicit rule matched (not just a URL/title guess).
+    pub explicit: bool,
+}
+
+fn exe_matches(rule_exe: &str, win: &WindowInfo) -> bool {
+    let r = rule_exe.to_lowercase();
+    if r.contains(['\\', '/']) {
+        win.exe_path.to_lowercase() == r
+    } else {
+        let name = win.exe_name().to_lowercase();
+        name == r || name.trim_end_matches(".exe") == r.trim_end_matches(".exe")
+    }
+}
+
+fn title_matches(rule_title: &str, title: &str) -> bool {
+    if let Some(pat) = rule_title.strip_prefix("re:") {
+        RegexBuilder::new(pat).case_insensitive(true).build().map(|re| re.is_match(title)).unwrap_or(false)
+    } else {
+        title.to_lowercase().contains(&rule_title.to_lowercase())
+    }
+}
+
+/// Score of a single rule (0 = no match). An exe match is worth more than a title match,
+/// and a rule that pins both is the strongest.
+fn rule_score(rule: &MatchRule, win: &WindowInfo) -> u32 {
+    // Unknown fields come from a newer version and may narrow the rule in a way we can't check.
+    if !rule.extra.is_empty() || (rule.exe.is_none() && rule.title.is_none()) {
+        return 0;
+    }
+    let mut score = 0;
+    if let Some(exe) = &rule.exe {
+        if !exe_matches(exe, win) {
+            return 0;
+        }
+        score += 100;
+    }
+    if let Some(t) = &rule.title {
+        if !title_matches(t, &win.title) {
+            return 0;
+        }
+        score += 60;
+    }
+    score
+}
+
+/// The site a saved URL names, for finding it in a window title. It needs a dot.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    // "user@" and "[...]" never named a site here, and reading them now would match new windows.
+    if rest.split(['/', '?', '#']).next()?.contains(['@', '[']) {
+        return None;
+    }
+    let host = entry_host(url)?;
+    let host = host.trim_start_matches("www.");
+    host.contains('.').then(|| host.to_string())
+}
+
+/// The "name" part of a domain: accounts.google.com -> google, bbc.co.uk -> bbc.
+fn site_label(host: &str) -> Option<&str> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let sld_suffix = matches!(parts[parts.len() - 2], "co" | "com" | "net" | "org" | "edu" | "gov" | "ac");
+    let idx = if sld_suffix && parts.len() >= 3 { parts.len() - 3 } else { parts.len() - 2 };
+    parts.get(idx).copied().filter(|l| l.len() >= 3)
+}
+
+/// Fallback for logins without rules (e.g. fresh Proton Pass imports):
+/// browser window titles usually contain the site name.
+fn implicit_score(entry: &Entry, win: &WindowInfo) -> u32 {
+    let title = strip_browser_suffix(&win.title.to_lowercase());
+    let mut best = 0;
+    for url in &entry.urls {
+        if let Some(host) = url_host(url) {
+            if title.contains(&host) {
+                best = best.max(40);
+            } else if let Some(label) = site_label(&host)
+                && contains_word(&title, label)
+            {
+                best = best.max(25);
+            }
+        }
+    }
+    let et = entry.title.to_lowercase();
+    if et.len() >= 3 && contains_word(&title, &et) {
+        best = best.max(20);
+    }
+    best
+}
+
+/// "GitHub - Google Chrome" -> "github", so the browser's own name doesn't match logins.
+fn strip_browser_suffix(title: &str) -> String {
+    const SUFFIXES: [&str; 8] = [
+        " - google chrome",
+        " - mozilla firefox",
+        " — mozilla firefox",
+        " - brave",
+        " - opera",
+        " - vivaldi",
+        " - chromium",
+        " - zen browser",
+    ];
+    let mut t = title.trim().to_string();
+    // Edge uses "and N more pages - Profile 1 - Microsoft Edge"; just cut at its name.
+    if let Some(i) = t.find(" - microsoft\u{200b} edge").or_else(|| t.find(" - microsoft edge")) {
+        t.truncate(i);
+    }
+    for s in SUFFIXES {
+        if let Some(stripped) = t.strip_suffix(s) {
+            t = stripped.to_string();
+        }
+    }
+    t
+}
+
+/// Substring match that respects word boundaries, so "x" or "git" don't match everything.
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    haystack.match_indices(needle).any(|(i, _)| {
+        let before = haystack[..i].chars().next_back();
+        let after = haystack[i + needle.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric()) && !after.is_some_and(|c| c.is_alphanumeric())
+    })
+}
+
+/// All logins that fit the window, best first.
+pub fn candidates(entries: &[Entry], w: &WindowInfo) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = entries
+        .iter()
+        .filter_map(|e| {
+            let explicit = e.rules.iter().map(|r| rule_score(r, w)).max().unwrap_or(0);
+            if explicit > 0 {
+                return Some(Candidate { id: e.id, score: explicit, explicit: true });
+            }
+            if e.rules.is_empty() {
+                let s = implicit_score(e, w);
+                if s > 0 {
+                    return Some(Candidate { id: e.id, score: s, explicit: false });
+                }
+            }
+            None
+        })
+        .collect();
+    out.sort_by_key(|c| std::cmp::Reverse(c.score));
+    out
+}
+
+/// Auto-type straight away only when there is a single clear winner from an explicit rule.
+/// Anything else (guesses, ties) should go through the picker.
+pub fn clear_winner(c: &[Candidate]) -> Option<Uuid> {
+    match c {
+        [only] if only.explicit => Some(only.id),
+        [first, second, ..] if first.explicit && first.score > second.score => Some(first.id),
+        _ => None,
+    }
+}
+
+/// The rule that would link a login to this window (its exe).
+/// None for browsers: they host every site, and page titles are too generic
+/// ("Sign in") to link safely. Browser tabs are matched by the login's URLs instead.
+pub fn suggested_rule(w: &WindowInfo) -> Option<MatchRule> {
+    let exe = w.exe_name();
+    if exe.is_empty() || BROWSERS.contains(&exe.to_lowercase().as_str()) {
+        return None;
+    }
+    Some(MatchRule { exe: Some(exe.to_string()), ..Default::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win(title: &str, exe: &str) -> WindowInfo {
+        WindowInfo { title: title.into(), exe_path: exe.into() }
+    }
+
+    fn exe_rule(exe: &str) -> MatchRule {
+        MatchRule { exe: Some(exe.into()), ..Default::default() }
+    }
+
+    fn title_rule(title: &str) -> MatchRule {
+        MatchRule { title: Some(title.into()), ..Default::default() }
+    }
+
+    fn with_url(title: &str, url: &str) -> Entry {
+        let mut e = Entry::new(title, 0);
+        e.urls.push(url.into());
+        e
+    }
+
+    #[test]
+    fn exe_rule_beats_url_guess() {
+        let mut discord = Entry::new("Discord", 0);
+        discord.rules.push(exe_rule("discord.exe"));
+        let web = with_url("Discord web", "https://discord.com/login");
+        let entries = vec![web, discord];
+        let w = win("Discord", r"C:\Users\me\AppData\Local\Discord\app-1.0\Discord.exe");
+        let c = candidates(&entries, &w);
+        assert_eq!(c[0].id, entries[1].id);
+        assert_eq!(clear_winner(&c), Some(entries[1].id));
+    }
+
+    #[test]
+    fn browser_title_uses_url() {
+        let gh = with_url("GitHub", "https://github.com/login");
+        let g = with_url("Google", "https://accounts.google.com/");
+        let entries = vec![gh, g];
+        let w = win("Sign in to GitHub · GitHub - Google Chrome", r"C:\Program Files\Google\Chrome\chrome.exe");
+        let c = candidates(&entries, &w);
+        // "Google Chrome" is stripped, so only GitHub fits. It's still a guess,
+        // so nothing gets typed without confirming.
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].id, entries[0].id);
+        assert_eq!(clear_winner(&c), None);
+    }
+
+    #[test]
+    fn combined_rule_needs_both() {
+        let r = MatchRule { exe: Some("chrome.exe".into()), title: Some("re:^Roblox".into()), ..Default::default() };
+        assert_eq!(rule_score(&r, &win("Roblox - Chrome", r"C:\x\chrome.exe")), 160);
+        assert_eq!(rule_score(&r, &win("Roblox", r"C:\x\firefox.exe")), 0);
+        assert_eq!(rule_score(&r, &win("Play Roblox", r"C:\x\chrome.exe")), 0);
+    }
+
+    #[test]
+    fn hosts_and_labels() {
+        assert_eq!(url_host("https://www.Example.com:8080/a?b").as_deref(), Some("example.com"));
+        assert_eq!(url_host("example.com/@me").as_deref(), Some("example.com"));
+        assert_eq!(url_host("http://localhost:3000"), None);
+        assert_eq!(site_label("bbc.co.uk"), Some("bbc"));
+        assert_eq!(site_label("accounts.google.com"), Some("google"));
+        assert!(contains_word("login - steam", "steam"));
+        assert!(!contains_word("steamy", "steam"));
+    }
+
+    /// The old window parser read none of these as a site, so reading one now would offer a password somewhere new.
+    #[test]
+    fn saved_urls_that_never_matched_a_window_still_do_not() {
+        for url in [
+            "https://user:pw@example.com",
+            "https://other.net@example.com",
+            "https://[::ffff:1.2.3.4]/",
+            "https://[example.com]/",
+            "www.www.com",
+        ] {
+            let entries = vec![with_url("zz", url)];
+            let w = win("example www 1.2.3.4 ::ffff:1.2.3.4 example.com www.com", r"C:\x\a.exe");
+            assert!(candidates(&entries, &w).is_empty(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_rule_from_a_newer_version_never_matches() {
+        let w = win("Steam", r"C:\x\steam.exe");
+        for mut r in [exe_rule("steam.exe"), title_rule("Steam")] {
+            assert!(rule_score(&r, &w) > 0);
+            r.extra.insert("class".into(), "x".into());
+            assert_eq!(rule_score(&r, &w), 0);
+            let mut e = with_url("Steam", "https://steam.com");
+            e.rules.push(r);
+            // Nor does the entry fall back to guessing: it still has a link of its own.
+            assert!(candidates(std::slice::from_ref(&e), &w).is_empty());
+            // A rule we do understand still counts.
+            e.rules.push(exe_rule("steam"));
+            assert_eq!(candidates(std::slice::from_ref(&e), &w)[0].score, 100);
+        }
+    }
+
+    #[test]
+    fn exe_rules_take_a_name_or_a_full_path() {
+        let w = win("", r"C:\Apps\Steam.exe");
+        for exe in ["steam", "STEAM.EXE", r"c:\apps\steam.exe"] {
+            assert_eq!(rule_score(&exe_rule(exe), &w), 100, "{exe}");
+        }
+        for exe in [r"C:\Other\Steam.exe", r"apps\steam.exe", "steamx.exe", "tea"] {
+            assert_eq!(rule_score(&exe_rule(exe), &w), 0, "{exe}");
+        }
+        assert_eq!(rule_score(&MatchRule::default(), &w), 0);
+    }
+
+    #[test]
+    fn title_rules_are_plain_text_or_a_regex() {
+        let w = win("Steam Sign In", "");
+        assert_eq!(rule_score(&title_rule("sign in"), &w), 60);
+        assert_eq!(rule_score(&title_rule("re:^steam .* in$"), &w), 60);
+        assert_eq!(rule_score(&title_rule("^steam"), &w), 0);
+        // A broken or oversized pattern matches nothing.
+        assert_eq!(rule_score(&title_rule("re:("), &w), 0);
+        assert_eq!(rule_score(&title_rule(r"re:\w{1000}{1000}|Steam"), &w), 0);
+    }
+
+    #[test]
+    fn a_tie_or_a_guess_is_never_typed_straight_away() {
+        let c = |n: u128, score, explicit| Candidate { id: Uuid::from_u128(n), score, explicit };
+        assert_eq!(clear_winner(&[]), None);
+        assert_eq!(clear_winner(&[c(1, 40, false)]), None);
+        assert_eq!(clear_winner(&[c(1, 100, true), c(2, 100, true)]), None);
+        assert_eq!(clear_winner(&[c(1, 160, true), c(2, 100, true)]), Some(Uuid::from_u128(1)));
+    }
+
+    #[test]
+    fn browsers_are_never_linked() {
+        assert_eq!(suggested_rule(&win("Steam", r"C:\x\Steam.exe")), Some(exe_rule("Steam.exe")));
+        for b in BROWSERS {
+            assert_eq!(suggested_rule(&win("Sign in", &format!(r"C:\x\{}", b.to_uppercase()))), None, "{b}");
+        }
+        assert_eq!(suggested_rule(&win("Sign in", "")), None);
+    }
+}

@@ -5,5 +5,7 @@ pub mod entry;
 pub mod merge;
 pub mod password;
 pub mod sequence;
+pub mod site;
 pub mod totp;
 pub mod vault;
+pub mod window;
