@@ -13,7 +13,11 @@ csv = "1.4.0"
 dirs = "7.0.0"
 enigo = "0.6.1"
 ferrokey-core = { path = "crates/ferrokey-core" }
+ferrokey-os = { path = "crates/ferrokey-os" }
+# Each program passes its own `trial` feature on.
+ferrokey-service = { path = "crates/ferrokey-service", default-features = false }
 getrandom = "0.4"
+png = "0.18"
 regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -24,6 +28,7 @@ totp-rs = { version = "5", features = ["otpauth", "zeroize"] }
 tray-icon = "0.28.0"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 windows = "0.101.0"
+winresource = "0.1"
 zeroize = { version = "1.9.2", features = ["serde"] }
 # Deflate only, in pure Rust: core is also built for Android.
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

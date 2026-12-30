@@ -123,6 +123,18 @@ impl Handle {
         let _ = self.to_service.send(Message::Lock);
     }
 
+    /// Before the program ends: finish what's being done, such as a save, and lock. False if that takes longer than
+    /// `patience`.
+    pub fn lock_and_wait(&self, patience: Duration) -> bool {
+        let (reply, answer) = mpsc::channel();
+        let lock = |s: &mut Service| {
+            s.lock();
+            Ok(Reply::Ok)
+        };
+        let _ = self.to_service.send(Message::Ask(Box::new(lock), reply));
+        answer.recv_timeout(patience).is_ok()
+    }
+
     /// Never waits, so the tray can ask while it draws.
     pub fn unlocked(&self) -> bool {
         self.unlocked.load(Ordering::Acquire)
@@ -398,6 +410,21 @@ mod tests {
         assert!(h.unlocked(), "not until it's done");
         go.send(()).unwrap();
         assert!(is_locked(&h) && !h.unlocked());
+    }
+
+    #[test]
+    fn leaving_waits_for_what_is_being_done() {
+        let (_dir, h) = running();
+        let cli = Connection::open(&h, Role::Cli).unwrap();
+        unlock(&h).unwrap();
+        cli.answer(Request::Auth { password: Zeroizing::new(PW.into()) }).unwrap();
+        let (go, wait) = mpsc::channel::<()>();
+        h.to_service.send(Message::With(Box::new(move |_| wait.recv().unwrap()))).unwrap();
+        assert!(!h.lock_and_wait(Duration::from_millis(50)), "but not for ever");
+        go.send(()).unwrap();
+        assert!(h.lock_and_wait(Duration::from_secs(20)));
+        assert!(!h.unlocked());
+        assert_eq!(cli.answer(Request::List { query: String::new() }).unwrap_err().code, Code::NotAllowed);
     }
 
     #[test]
