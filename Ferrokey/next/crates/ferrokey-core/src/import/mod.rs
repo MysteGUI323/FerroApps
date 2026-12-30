@@ -20,7 +20,7 @@ pub struct MergeStats {
 ///
 /// Entries with the same `source` are the same login, and each is matched by one incoming entry
 /// at most, so two CSV rows that look alike both stay. A match only takes the export's values if
-/// the export is newer. Match rules and auto-type sequence are always yours.
+/// the export is newer, except that an empty password or 2FA secret is always filled. Match rules and auto-type sequence are always yours.
 pub fn merge(d: &mut VaultData, incoming: Vec<Entry>, now: i64) -> MergeStats {
     // Closest matches first, over all rows, so the order of the rows doesn't decide who gets what.
     let passes: [fn(&Entry, &Entry) -> bool; 3] = [same_contents, |a, b| a.password == b.password, |_, _| true];
@@ -44,9 +44,11 @@ pub fn merge(d: &mut VaultData, incoming: Vec<Entry>, now: i64) -> MergeStats {
     let mut stats = MergeStats::default();
     for (mut new, found) in incoming.into_iter().zip(matches) {
         let Some(i) = found else {
-            // 0 = the export gave no time.
-            if new.modified == 0 {
-                new.modified = now;
+            // 0 = the export gave no time. Never stored like that.
+            for time in [&mut new.created, &mut new.modified] {
+                if *time == 0 {
+                    *time = now;
+                }
             }
             d.entries.push(new);
             stats.added += 1;
@@ -55,7 +57,10 @@ pub fn merge(d: &mut VaultData, incoming: Vec<Entry>, now: i64) -> MergeStats {
         let e = &mut d.entries[i];
         if same_contents(e, &new) {
             stats.unchanged += 1;
-        } else if new.modified > e.modified && take(e, new) {
+            continue;
+        }
+        let changed = if new.modified > e.modified { take(e, new) } else { fill(e, new) };
+        if changed {
             // Counts as an edit made now, so phone sync doesn't undo it.
             e.touch(now);
             stats.updated += 1;
@@ -76,6 +81,18 @@ fn same_contents(a: &Entry, b: &Entry) -> bool {
         && a.notes == b.notes
         && a.totp == b.totp
         && a.group == b.group
+}
+
+/// Fill an empty password or 2FA secret, which loses nothing. True if `e` changed.
+fn fill(e: &mut Entry, mut new: Entry) -> bool {
+    let mut changed = false;
+    for (here, there) in [(&mut e.password, &mut new.password), (&mut e.totp, &mut new.totp)] {
+        if here.is_empty() && !there.is_empty() {
+            std::mem::swap(here, there);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Take the values of `new`, except that an empty secret never replaces one. True if `e` changed.
@@ -228,13 +245,59 @@ mod tests {
     }
 
     #[test]
+    fn a_reimport_brings_back_2fa_the_old_app_dropped() {
+        let json = br#"{"vaults": {"s": {"name": "V", "items": [{"itemId": "i", "createTime": 10, "modifyTime": 20,
+            "data": {"type": "login", "metadata": {"name": "A"}, "content": {"password": "exported"},
+              "extraFields": [{"fieldName": "2FA", "type": "totp", "data": {"totpUri": "SEED"}}]}}]}}}"#;
+        let export = || protonpass::parse("data.json", json, false, 30).unwrap().entries;
+        // What the old app stored: no 2FA. Then edited here.
+        let mut old = export().remove(0);
+        old.totp.clear();
+        old.password = "edited".into();
+        old.modified = 100;
+        let mut data = holding(old);
+
+        assert_eq!(counts(merge(&mut data, export(), 200)), (0, 1, 0, 0));
+        let e = &data.entries[0];
+        assert_eq!((e.totp.as_str(), e.password.as_str(), e.modified), ("SEED", "edited", 200));
+
+        let before = data.clone();
+        assert_eq!(counts(merge(&mut data, export(), 300)), (0, 0, 0, 1));
+        assert!(data == before);
+    }
+
+    #[test]
+    fn only_an_empty_password_or_2fa_is_filled_from_an_older_export() {
+        for modified in [0, 50, 100] {
+            let mut data = holding(login("", "", "", 100));
+            data.entries[0].username = "mine".into();
+            let s = merge(&mut data, vec![login("pw", "seed", "note", modified)], 200);
+            assert_eq!(counts(s), (0, 1, 0, 0));
+            let e = &data.entries[0];
+            assert_eq!((e.password.as_str(), e.totp.as_str(), e.notes.as_str()), ("pw", "seed", ""));
+            assert_eq!((e.username.as_str(), e.modified), ("mine", 200));
+        }
+    }
+
+    #[test]
     fn an_export_without_times_never_overwrites() {
         let mut data = VaultData::default();
         merge(&mut data, csv("A,u,one,,V,\n"), 100);
-        assert_eq!(data.entries[0].modified, 100);
+        assert_eq!((data.entries[0].created, data.entries[0].modified), (50, 100));
         let before = data.clone();
+        assert_eq!(counts(merge(&mut data, csv("A,u,one,,V,\n"), 150)), (0, 0, 1, 0));
+        assert!(data == before);
         assert_eq!(counts(merge(&mut data, csv("A,u,changed,,V,\n"), 200)), (0, 0, 0, 1));
         assert!(data == before);
+    }
+
+    #[test]
+    fn a_login_is_never_stored_without_times() {
+        let mut e = login("pw", "", "", 0);
+        e.created = 0;
+        let mut data = VaultData::default();
+        merge(&mut data, vec![e], 70);
+        assert_eq!((data.entries[0].created, data.entries[0].modified), (70, 70));
     }
 
     #[test]
