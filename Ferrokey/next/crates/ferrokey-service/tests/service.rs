@@ -526,9 +526,22 @@ fn lists_hold_no_secrets() {
         (r"https://bob:ze\bra@a.example", ""),
         ("https://bob:z@ze/bra@a.example", ""),
         ("https://bob:zebra@", ""),
-        ("https://a.example/@bob", ""),
-        ("https://a.example?to=bob@b.example", ""),
-        ("https://a.example#@", ""),
+        // Nothing before the `/`, `?` or `#` but a plain host name.
+        ("https://medium.com/@name", "medium.com"),
+        ("https://a.example/@bob", "a.example"),
+        ("https://a.example?to=bob@b.example", "a.example"),
+        ("https://a.example#@", "a.example"),
+        ("https://www.A-1.example/@bob", "a-1.example"),
+        ("web+app://a.example/@bob", "a.example"),
+        // A "port" may be a password, and the "host" before it a name.
+        ("https://bob:12/bra@a.example", ""),
+        ("https://bob.smith:12/bra@a.example", ""),
+        ("https://a.example:8080/@bob", ""),
+        ("https://ze/bra@a.example", ""),
+        ("https://zé.bra/x@a.example", ""),
+        ("https://ze_x.bra/x@a.example", ""),
+        ("ze bra://a.example/@bob", ""),
+        ("://a.example/@bob", ""),
     ] {
         outside(&dir, |d| d.entries[0].urls = vec![saved.into()]);
         assert_eq!(summaries(s.handle(c, list(""), now))[0].url, shown, "{saved}");

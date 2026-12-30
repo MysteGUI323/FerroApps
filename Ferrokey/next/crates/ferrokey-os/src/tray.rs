@@ -2,6 +2,7 @@
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{io, thread};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -24,6 +25,8 @@ pub enum TrayEvent {
 
 /// How often the tooltip is asked for, in milliseconds.
 const TOOLTIP_EVERY: u32 = 1000;
+/// How long to look after the icon. At sign-in, Windows may not take icons yet, and nobody says so.
+const SETTLING: Duration = Duration::from_secs(30);
 
 /// False if another copy runs; that one is asked to call its `on_open`, and this one should exit.
 pub fn single_instance(name: &str, on_open: impl Fn() + Send + 'static) -> bool {
@@ -85,15 +88,20 @@ pub fn run_tray(
         }
     })));
 
-    let mut shown = tooltip();
+    let image = Icon::from_rgba(icon_rgba, size, size).map_err(io::Error::other)?;
     // It puts itself back when Explorer restarts, with the last tooltip it took.
-    let icon = TrayIconBuilder::new()
-        .with_icon(Icon::from_rgba(icon_rgba, size, size).map_err(io::Error::other)?)
-        .with_tooltip(&shown)
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .build()
-        .map_err(io::Error::other)?;
+    let build = |tip: &str| {
+        TrayIconBuilder::new()
+            .with_icon(image.clone())
+            .with_tooltip(tip)
+            .with_menu(Box::new(menu.clone()))
+            .with_menu_on_left_click(false)
+            .build()
+            .map_err(io::Error::other)
+    };
+    let started = Instant::now();
+    let mut shown = tooltip();
+    let mut icon = build(&shown)?;
 
     let timer = unsafe { SetTimer(None, 0, TOOLTIP_EVERY, None) };
     if timer == 0 {
@@ -101,6 +109,13 @@ pub fn run_tray(
     }
     let ended = pump(|msg| {
         if msg.hwnd.0.is_null() && msg.message == WM_TIMER && msg.wParam.0 == timer {
+            // Not `rect()`: it's also None for an icon that's there but behind the arrow.
+            let exists = || icon.set_tooltip(Some(&shown)).is_ok();
+            if make_again(started.elapsed(), exists)
+                && let Ok(new) = build(&shown)
+            {
+                icon = new;
+            }
             refresh(&mut shown, tooltip(), |tip| icon.set_tooltip(Some(tip)).is_ok());
         }
     });
@@ -125,6 +140,11 @@ fn pump(mut each: impl FnMut(&MSG)) -> io::Result<()> {
     }
 }
 
+/// Should the icon be made again? `exists` asks Windows whether it has it.
+fn make_again(running_for: Duration, exists: impl FnOnce() -> bool) -> bool {
+    running_for < SETTLING && !exists()
+}
+
 /// `set` only what's new. If it fails, as it does while Explorer restarts, the next call tries again.
 fn refresh(shown: &mut String, now: String, set: impl FnOnce(&str) -> bool) {
     if *shown != now && set(&now) {
@@ -136,7 +156,7 @@ fn opens(e: &TrayIconEvent) -> bool {
     matches!(
         e,
         TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
-            | TrayIconEvent::DoubleClick { .. }
+            | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
     )
 }
 
@@ -152,7 +172,6 @@ fn picked(id: &str) -> Option<TrayEvent> {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use tray_icon::{Rect, TrayIconId, dpi::PhysicalPosition};
     use windows::Win32::Security::Authorization::{
@@ -211,15 +230,29 @@ mod tests {
     }
 
     #[test]
-    fn a_left_click_or_a_double_click_opens() {
+    fn a_left_click_or_double_click_opens() {
         let (id, position, rect) = (TrayIconId::new("x"), PhysicalPosition::new(0.0, 0.0), Rect::default());
         let click =
             |button, button_state| TrayIconEvent::Click { id: id.clone(), position, rect, button, button_state };
         assert!(opens(&click(MouseButton::Left, MouseButtonState::Up)));
         assert!(!opens(&click(MouseButton::Left, MouseButtonState::Down)));
         assert!(!opens(&click(MouseButton::Right, MouseButtonState::Up)));
-        assert!(opens(&TrayIconEvent::DoubleClick { id: id.clone(), position, rect, button: MouseButton::Left }));
+        let double = |button| TrayIconEvent::DoubleClick { id: id.clone(), position, rect, button };
+        assert!(opens(&double(MouseButton::Left)));
+        assert!(!opens(&double(MouseButton::Right)) && !opens(&double(MouseButton::Middle)));
         assert!(!opens(&TrayIconEvent::Enter { id: id.clone(), position, rect }));
+    }
+
+    /// Windows may not be ready for icons yet when the user has just signed in.
+    #[test]
+    fn a_missing_icon_is_made_again_at_first() {
+        let after = Duration::from_secs;
+        for early in [after(1), after(29)] {
+            assert!(make_again(early, || false) && !make_again(early, || true));
+        }
+        for late in [after(30), after(3600)] {
+            assert!(!make_again(late, || panic!("Windows is asked for nothing")));
+        }
     }
 
     #[test]

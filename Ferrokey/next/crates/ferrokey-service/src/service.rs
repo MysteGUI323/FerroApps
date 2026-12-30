@@ -493,7 +493,18 @@ fn without_password(url: &str) -> String {
     let Some((before, _)) = url.rsplit_once('@') else { return url.into() };
     // With one of these before the last `@`, what looks like the host may be part of the name or password.
     let host_follows = before.split_once("://").is_some_and(|(_, user)| !user.contains(['/', '?', '#']));
-    if host_follows { page_host(url).unwrap_or_default() } else { String::new() }
+    let host = if host_follows { page_host(url) } else { plain_host(url) };
+    host.unwrap_or_default()
+}
+
+/// The host of a link whose `@` comes later, as in `https://medium.com/@name`. None unless a plain host name is all
+/// there is before the first `/`, `?` or `#`. With a port, `bob.smith:12/3@a.example` would show a user name.
+fn plain_host(url: &str) -> Option<String> {
+    let only = |s: &str, signs: &[char]| s.chars().all(|c| c.is_ascii_alphanumeric() || signs.contains(&c));
+    let (scheme, rest) = url.split_once("://")?;
+    let host = &rest[..rest.find(['/', '?', '#'])?];
+    let plain = !scheme.is_empty() && only(scheme, &['+', '.', '-']) && only(host, &['.', '-']) && host.contains('.');
+    if plain { page_host(&format!("https://{host}")) } else { None }
 }
 
 /// Read and understand an export: the first half of `Import`. It may take as long as the drive likes, so the
