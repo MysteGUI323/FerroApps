@@ -705,11 +705,19 @@ fn a_missing_file_keeps_what_is_open() {
     let (w, c) = (window(&mut s, now), cli(&mut s, now));
     let raw = fs::read(vault(&dir)).unwrap();
     fs::remove_file(vault(&dir)).unwrap();
-    for r in [list(""), Request::Get { id }, add("B"), Request::Delete { id }, change_password(OTHER_PW), unlock(PW)] {
+    for r in [add("B"), Request::Delete { id }, change_password(OTHER_PW), unlock(PW)] {
         let m = refused(s.handle(w, r, now), Code::Failed);
-        assert!(m.contains("vault.fkv"), "{m}");
+        assert!(m.contains("vault.fkv") && m.contains("Recycle Bin") && m.contains("most recent change"), "{m}");
     }
     refused(s.handle(c, auth(PW), now), Code::Failed);
+    // It can still be looked at, so recent changes can be written down.
+    for who in [w, c] {
+        assert_eq!(titles(s.handle(who, list(""), now)), ["A"]);
+        assert_eq!(fields(s.handle(who, Request::Get { id }, now)).password.as_str(), "zebra-password");
+        let r = s.handle(who, Request::MatchWindow { exe_path: "".into(), title: "".into() }, now);
+        assert!(matches!(r, Ok(Reply::Matches { .. })));
+        assert_eq!(status(s.handle(who, Request::Status, now)), (false, false));
+    }
     assert!(s.unlocked() && !vault(&dir).exists());
     fs::write(vault(&dir), raw).unwrap();
     assert_eq!(titles(s.handle(w, list(""), now)), ["A"]);
@@ -726,8 +734,8 @@ fn an_older_vault_put_back_is_announced_once() {
         s.handle(c, add("B"), now).unwrap();
         s.handle(c, add("newest"), now).unwrap();
         fs::remove_file(vault(&dir)).unwrap();
-        let m = refused(s.handle(c, list(""), now), Code::Failed);
-        assert!(m.contains("Recycle Bin") && m.contains("most recent change"), "{m}");
+        // Only reading notices that it's gone, and that's enough.
+        assert_eq!(titles(s.handle(c, list(""), now)), ["A", "B", "newest"]);
 
         // The backup lacks the last save.
         let old = fs::read(dir.path().join("vault.bak")).unwrap();

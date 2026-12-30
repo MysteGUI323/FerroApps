@@ -240,7 +240,10 @@ impl Service {
     fn sign_in(&mut self, c: ClientId, password: &str, now: Instant) -> Response {
         let path = self.vault_path()?;
         let right = if self.store.is_some() {
-            self.refresh()?.verify_password(password).map_err(|e| failure(Code::Failed, e))?
+            if !self.refresh()? {
+                return Err(self.store_failure(StoreError::Missing(path)));
+            }
+            self.store()?.verify_password(password).map_err(|e| failure(Code::Failed, e))?
         } else {
             match Store::open(&path, password) {
                 Ok(store) => {
@@ -274,13 +277,13 @@ impl Service {
     /// The caller may.
     fn use_vault(&mut self, req: Request) -> Response {
         match req {
-            Request::List { query } => Ok(Reply::List(list(self.refresh()?.data(), &query))),
+            Request::List { query } => Ok(Reply::List(list(self.read()?, &query))),
             Request::Get { id } => {
-                let e = self.refresh()?.data().get(id).ok_or_else(no_such_login)?;
+                let e = self.read()?.get(id).ok_or_else(no_such_login)?;
                 Ok(Reply::Login { fields: Fields::from(e), created: e.created, modified: e.modified })
             }
             Request::MatchWindow { exe_path, title } => {
-                let all = window::candidates(&self.refresh()?.data().entries, &WindowInfo { title, exe_path });
+                let all = window::candidates(&self.read()?.entries, &WindowInfo { title, exe_path });
                 let list = all.iter().map(|c| (c.id, c.score, c.explicit)).collect();
                 Ok(Reply::Matches { list, winner: window::clear_winner(&all) })
             }
@@ -330,16 +333,25 @@ impl Service {
         self.store.as_mut().ok_or_else(|| failure(Code::Locked, "Ferrokey is locked"))
     }
 
-    /// The vault as it is on disk now, or as we know it if another program holds the file for a moment.
-    fn refresh(&mut self) -> Result<&Store, Failure> {
+    /// Take over what another program changed. False = the file is gone, and what's in memory is all there is.
+    fn refresh(&mut self) -> Result<bool, Failure> {
         match self.store()?.refresh() {
-            Err(StoreError::Io(_)) => {}
-            Ok(true) if self.was_missing => return Err(self.store_failure(StoreError::ChangedOutside)),
-            result => {
-                self.settle(result)?;
+            // Another program holds it for a moment.
+            Err(StoreError::Io(_)) => Ok(true),
+            Err(StoreError::Missing(_)) => {
+                self.was_missing = true;
+                Ok(false)
             }
+            Ok(true) if self.was_missing => Err(self.store_failure(StoreError::ChangedOutside)),
+            result => self.settle(result).map(|_| true),
         }
-        self.store().map(|s| &*s)
+    }
+
+    /// The vault as it is on disk now, or as we know it if the file can't be read or is gone: then this is the
+    /// user's chance to look up what a backup may lack.
+    fn read(&mut self) -> Result<&VaultData, Failure> {
+        self.refresh()?;
+        self.store().map(|s| s.data())
     }
 
     fn change<R>(&mut self, f: impl FnOnce(&mut VaultData) -> R) -> Result<R, Failure> {
@@ -373,10 +385,10 @@ impl Service {
             StoreError::Missing(path) => {
                 self.was_missing = true;
                 let m = format!(
-                    "the vault file {} is gone, so nothing was read or saved. Put the original back if you can, for \
+                    "the vault file {} is gone, so nothing can be saved. Put the original back if you can, for \
                      example from the Recycle Bin. There may be a backup beside it, ending in .bak, but it may lack the \
-                     most recent change: write down what you changed lately before you restore it, or lock or close \
-                     Ferrokey",
+                     most recent change: look up and write down what you changed lately before you restore it, or \
+                     lock or close Ferrokey",
                     path.display()
                 );
                 failure(Code::Failed, m)

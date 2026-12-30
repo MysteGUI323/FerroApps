@@ -79,6 +79,8 @@ pub enum Reply {
     /// but the old backup, which opens with the old one, couldn't be deleted.
     Warning(String),
     /// `locked` is the window's side. It stays true when only a command line has the vault open.
+    /// Neither `exists` nor `locked` means the open vault's file is gone: it can still be read, from memory, but not
+    /// changed. The user should be warned, as locking or closing Ferrokey may lose the last copy.
     Status {
         exists: bool,
         locked: bool,
