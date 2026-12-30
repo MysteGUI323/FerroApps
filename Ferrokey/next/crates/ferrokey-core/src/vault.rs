@@ -16,7 +16,7 @@
 use std::fmt::{self, Write as _};
 use std::io;
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
@@ -71,7 +71,7 @@ pub enum VaultError {
     WrongPassword,
     #[error("vault contents are unreadable")]
     Unreadable,
-    #[error("encryption failed")]
+    #[error("an encryption step failed; the PC may be out of memory")]
     Crypto,
 }
 
@@ -211,9 +211,15 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
 fn derive_key(password: &str, salt: &[u8], kdf: KdfParams) -> Result<Key, VaultError> {
     kdf.check()?;
     let params = Params::new(kdf.m_cost, kdf.t_cost, kdf.p_cost, Some(32)).map_err(|_| VaultError::UnsafeSettings)?;
+    // The last blocks of the working memory lead to the key, so it's ours to wipe.
+    // Reserved first: too little memory must be an error, not an abort.
+    let count = params.block_count();
+    let mut blocks = Zeroizing::new(Vec::new());
+    blocks.try_reserve_exact(count).map_err(|_| VaultError::Crypto)?;
+    blocks.resize(count, Block::default());
     let mut key = Zeroizing::new([0u8; 32]);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(password.as_bytes(), salt, key.as_mut())
+        .hash_password_into_with_memory(password.as_bytes(), salt, key.as_mut(), blocks.as_mut_slice())
         .map_err(|_| VaultError::Crypto)?;
     Ok(key)
 }

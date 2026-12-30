@@ -17,6 +17,13 @@ totp-rs = { version = "5", features = ["otpauth", "zeroize"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 zeroize = { version = "1.9.2", features = ["serde"] }
 
+# Argon2 is unusably slow unoptimised, which made the tests take half a minute.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.release]
 strip = true
 lto = true

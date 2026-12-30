@@ -91,9 +91,39 @@ fn unusual_master_passwords() {
 
 #[test]
 fn every_cut_off_file_is_an_error() {
-    for n in 0..RAW.len().min(80) {
-        assert!(OpenVault::open(&RAW[..n], "x").is_err());
+    // Shorter than a header and a tag.
+    for n in 0..73 {
+        assert!(OpenVault::open(&RAW[..n], "x").is_err(), "{n}");
     }
+    // Longer ones reach decryption, so use the right password: it must not be what fails them.
+    let (_, raw) = vault("pw");
+    assert!(OpenVault::open(&raw, "pw").is_ok());
+    for n in 0..raw.len() {
+        assert!(OpenVault::open(&raw[..n], "pw").is_err(), "{n}");
+    }
+}
+
+#[test]
+fn emoji_accents_and_spaces_survive() {
+    let (mut v, _) = vault("pw");
+    let e = &mut v.data.entries[0];
+    e.title = "  Café 🎮  ".into();
+    e.username = " zoë@exämple.com ".into();
+    e.password = "  pässwörd 🔑 ñ  ".into();
+    let back = OpenVault::open(&v.seal().unwrap(), "pw").unwrap();
+    let e = &back.data.entries[0];
+    assert_eq!(
+        (e.title.as_str(), e.username.as_str(), e.password.as_str()),
+        ("  Café 🎮  ", " zoë@exämple.com ", "  pässwörd 🔑 ñ  ")
+    );
+}
+
+#[test]
+fn open_other_refuses_a_changed_salt() {
+    let (v, raw) = vault("pw");
+    let mut bad = raw.clone();
+    bad[17] ^= 1;
+    assert!(v.open_other(&bad).unwrap().is_none());
 }
 
 #[test]
