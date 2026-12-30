@@ -490,10 +490,17 @@ fn summary(e: &Entry) -> Summary {
 
 /// A link with an `@` may hold a name and password, so of that only the host is shown, or nothing.
 fn without_password(url: &str) -> String {
-    let Some((before, _)) = url.rsplit_once('@') else { return url.into() };
+    let Some((before, after)) = url.rsplit_once('@') else { return url.into() };
     // With one of these before the last `@`, what looks like the host may be part of the name or password.
     let host_follows = before.split_once("://").is_some_and(|(_, user)| !user.contains(['/', '?', '#']));
-    let host = if host_follows { page_host(url) } else { plain_host(url) };
+    let host = if host_follows {
+        page_host(url)
+    } else if after.contains('.') {
+        // Most likely the real host, so what comes before it is a name or password.
+        None
+    } else {
+        plain_host(url)
+    };
     host.unwrap_or_default()
 }
 

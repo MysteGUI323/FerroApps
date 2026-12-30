@@ -509,6 +509,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uuid",
+ "windows 0.101.0",
  "winresource",
 ]
 

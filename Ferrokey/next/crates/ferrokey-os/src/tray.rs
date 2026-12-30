@@ -7,10 +7,12 @@ use std::{io, thread};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, KillTimer, MSG, PostQuitMessage, SetTimer, TranslateMessage, WM_TIMER,
+    DispatchMessageW, GetMessageW, IsWindow, KillTimer, MSG, PostQuitMessage, SetTimer, TranslateMessage, WM_TIMER,
 };
 use windows::core::HSTRING;
 
@@ -61,6 +63,7 @@ pub fn single_instance(name: &str, on_open: impl Fn() + Send + 'static) -> bool 
 }
 
 /// Show the icon until the user picks Quit. `on` hears about that too, and everything runs on the calling thread.
+/// Also ends if something closes the icon's hidden window: no icon and no Quit would be left.
 /// Only once per program: tray-icon keeps the first `on` it gets.
 pub fn run_tray(
     icon_rgba: Vec<u8>,
@@ -109,6 +112,11 @@ pub fn run_tray(
     }
     let ended = pump(|msg| {
         if msg.hwnd.0.is_null() && msg.message == WM_TIMER && msg.wParam.0 == timer {
+            // It stays when Explorer restarts.
+            if !unsafe { IsWindow(Some(HWND(icon.window_handle()))) }.as_bool() {
+                unsafe { PostQuitMessage(0) };
+                return;
+            }
             // Not `rect()`: it's also None for an icon that's there but behind the arrow.
             let exists = || icon.set_tooltip(Some(&shown)).is_ok();
             if make_again(started.elapsed(), exists)

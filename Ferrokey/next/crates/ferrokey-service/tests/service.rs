@@ -529,7 +529,6 @@ fn lists_hold_no_secrets() {
         // Nothing before the `/`, `?` or `#` but a plain host name.
         ("https://medium.com/@name", "medium.com"),
         ("https://a.example/@bob", "a.example"),
-        ("https://a.example?to=bob@b.example", "a.example"),
         ("https://a.example#@", "a.example"),
         ("https://www.A-1.example/@bob", "a-1.example"),
         ("web+app://a.example/@bob", "a.example"),
@@ -538,6 +537,9 @@ fn lists_hold_no_secrets() {
         ("https://bob.smith:12/bra@a.example", ""),
         ("https://a.example:8080/@bob", ""),
         ("https://ze/bra@a.example", ""),
+        // Nor when a host follows the last `@`: what looks like one before it may be a name.
+        ("https://bob.smith/x@a.example", ""),
+        ("https://a.example?to=bob@b.example", ""),
         ("https://zé.bra/x@a.example", ""),
         ("https://ze_x.bra/x@a.example", ""),
         ("ze bra://a.example/@bob", ""),

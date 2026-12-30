@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,13 +32,31 @@ enum Message {
 pub struct Handle {
     to_service: Sender<Message>,
     unlocked: Arc<AtomicBool>,
+    /// Requests that were read but whose answer isn't written yet.
+    unanswered: Arc<AtomicUsize>,
+}
+
+/// Counts one request in `Handle::unanswered` until it's dropped.
+struct Unanswered<'a>(&'a AtomicUsize);
+
+impl<'a> Unanswered<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Run the service on a thread of its own.
 pub fn spawn(service: Service) -> Handle {
     let (to_service, messages) = mpsc::channel();
     let unlocked = Arc::new(AtomicBool::new(service.unlocked()));
-    let handle = Handle { to_service, unlocked: unlocked.clone() };
+    let handle = Handle { to_service, unlocked: unlocked.clone(), unanswered: Arc::default() };
     thread::spawn(move || run(service, messages, &unlocked));
     handle
 }
@@ -100,7 +118,10 @@ impl Handle {
     pub fn serve(&self, mut r: impl BufRead, mut w: impl Write, role: Role) {
         let Some(connection) = Connection::open(self, role) else { return };
         loop {
-            let (id, body, last) = match read_line(&mut r, MAX_LINE) {
+            let line = read_line(&mut r, MAX_LINE);
+            // Until the answer is written, or serving ends.
+            let _unanswered = Unanswered::new(&self.unanswered);
+            let (id, body, last) = match line {
                 Ok(Some(line)) => match serde_json::from_slice::<Envelope<Request>>(&line) {
                     Ok(request) => (request.id, connection.answer(request.body), false),
                     // Its own message could quote a password.
@@ -133,6 +154,19 @@ impl Handle {
         };
         let _ = self.to_service.send(Message::Ask(Box::new(lock), reply));
         answer.recv_timeout(patience).is_ok()
+    }
+
+    /// Before the program ends: let every client hear what became of its request. False if that takes longer than
+    /// `patience`, as with a client that doesn't listen.
+    pub fn wait_for_answers(&self, patience: Duration) -> bool {
+        let start = Instant::now();
+        while self.unanswered.load(Ordering::Acquire) > 0 {
+            if start.elapsed() >= patience {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 
     /// Never waits, so the tray can ask while it draws.
@@ -425,6 +459,37 @@ mod tests {
         assert!(h.lock_and_wait(Duration::from_secs(20)));
         assert!(!h.unlocked());
         assert_eq!(cli.answer(Request::List { query: String::new() }).unwrap_err().code, Code::NotAllowed);
+    }
+
+    /// Quit must not end the program between a save and the news of it.
+    #[test]
+    fn leaving_waits_for_an_answer_on_its_way() {
+        struct Slow(mpsc::Sender<()>, Receiver<()>);
+        impl Write for Slow {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_dir, h) = running();
+        assert!(h.wait_for_answers(Duration::ZERO), "nobody asked anything");
+        let (started, has_started) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let serving = thread::spawn({
+            let h = h.clone();
+            let status = to_line(&Envelope { id: 1, body: Request::Status }).unwrap();
+            move || h.serve(&status[..], Slow(started, wait), Role::Cli)
+        });
+        has_started.recv().unwrap();
+        assert!(h.lock_and_wait(Duration::from_secs(20)));
+        assert!(!h.wait_for_answers(Duration::from_millis(50)), "but not for ever");
+        go.send(()).unwrap();
+        assert!(h.wait_for_answers(Duration::from_secs(20)));
+        serving.join().unwrap();
     }
 
     #[test]

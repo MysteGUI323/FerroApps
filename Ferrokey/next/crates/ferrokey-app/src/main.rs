@@ -22,6 +22,8 @@ const ICON: &[u8; (ICON_SIZE * ICON_SIZE * 4) as usize] = include_bytes!(concat!
 
 /// How long a save may keep the program from ending.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// And how long the news of it may.
+const ANSWERS: Duration = Duration::from_secs(1);
 
 /// Arguments change nothing: without a window yet, `--tray` is all it does.
 fn main() {
@@ -58,5 +60,11 @@ fn run() -> Result<(), String> {
     };
     let ended = tray::run_tray(ICON.to_vec(), ICON_SIZE, || tooltip(service.unlocked()), on);
     service.lock_and_wait(PATIENCE);
-    ended.map_err(|e| format!("Ferrokey has to close: {e}."))
+    if let Err(e) = ended {
+        gui::message_box(NAME, &format!("Ferrokey has to close: {e}."));
+        // Command lines were still answered while that was open.
+        service.lock_and_wait(PATIENCE);
+    }
+    service.wait_for_answers(ANSWERS);
+    Ok(())
 }
