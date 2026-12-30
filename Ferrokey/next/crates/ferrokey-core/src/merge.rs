@@ -19,7 +19,7 @@ pub struct Report {
 }
 
 /// Same login details? Ignores times and the fields only the PC uses.
-fn same_login(a: &Entry, b: &Entry) -> bool {
+pub(crate) fn same_login(a: &Entry, b: &Entry) -> bool {
     a.title == b.title
         && a.username == b.username
         && a.email == b.email

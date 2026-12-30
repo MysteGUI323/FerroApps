@@ -5,6 +5,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::entry::{DEFAULT_SEQUENCE, Entry, MatchRule, VaultData};
+use crate::merge::same_login;
 
 /// The parts of a login you can edit.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -117,7 +118,11 @@ pub fn put(data: &mut VaultData, id: Uuid, before: Option<&Fields>, after: &Fiel
     if e == *current {
         return Put::Unchanged;
     }
-    e.touch(now);
+    // Only for what the phone has too. A new link or sequence mustn't count as newer
+    // than a password changed on the phone.
+    if !same_login(current, &e) {
+        e.touch(now);
+    }
     *current = e;
     Put::Updated
 }
@@ -170,10 +175,61 @@ mod tests {
 
     #[test]
     fn each_field_is_written_on_its_own() {
-        let (mut d, id) = one_login();
-        let before = Fields::from(d.get(id).unwrap());
-        assert!(matches!(put(&mut d, id, Some(&before), &all_new(), 50), Put::Updated));
-        assert!(Fields::from(d.get(id).unwrap()) == all_new());
+        // What every field holds after someone else changed them all.
+        let elsewhere = Fields {
+            title: "C".into(),
+            username: "carol".into(),
+            email: "carol@example.com".into(),
+            password: "other".to_string().into(),
+            urls: vec!["https://other.example".into()],
+            notes: "theirs".to_string().into(),
+            totp: "KRSXG5CTMVRXEZLU".to_string().into(),
+            group: "h".into(),
+            rules: vec![rule("c.exe")],
+            sequence: Some("{USERNAME}".into()),
+        };
+        macro_rules! one_at_a_time {
+            ($($field:ident),*) => {$({
+                let (mut d, id) = one_login();
+                let before = Fields::from(d.get(id).unwrap());
+                put(&mut d, id, None, &elsewhere, 20);
+                let after = Fields { $field: all_new().$field, ..before.clone() };
+                assert!(matches!(put(&mut d, id, Some(&before), &after, 50), Put::Updated), stringify!($field));
+                let want = Fields { $field: all_new().$field, ..elsewhere.clone() };
+                assert!(Fields::from(d.get(id).unwrap()) == want, stringify!($field));
+            })*};
+        }
+        one_at_a_time!(title, username, email, password, urls, notes, totp, group, rules, sequence);
+    }
+
+    /// The phone changes the password at 100; then the PC saves `after` through `put` at 200 and they merge.
+    fn pc_only_edit_after_a_phone_edit(change: fn(&mut Fields)) {
+        for last_sync in [Some(50), None] {
+            let (mut pc, id) = one_login();
+            let mut phone = pc.clone();
+            phone.entries[0].password = "from phone".into();
+            phone.entries[0].touch(100);
+            let before = Fields::from(pc.get(id).unwrap());
+            let mut after = before.clone();
+            change(&mut after);
+            assert!(matches!(put(&mut pc, id, Some(&before), &after, 200), Put::Updated));
+            assert_eq!(pc.get(id).unwrap().modified, 10);
+            let report = merge(&mut pc, &phone, last_sync, 300);
+            assert_eq!((pc.entries.len(), report.conflicts), (1, 0), "{last_sync:?}");
+            let e = pc.get(id).unwrap();
+            assert_eq!(e.password, "from phone", "{last_sync:?}");
+            assert_eq!((&e.rules, &e.sequence), (&after.rules, &after.sequence), "{last_sync:?}");
+        }
+    }
+
+    #[test]
+    fn linking_a_program_is_not_a_login_edit() {
+        pc_only_edit_after_a_phone_edit(|f| f.rules.push(rule("a.exe")));
+    }
+
+    #[test]
+    fn setting_a_sequence_is_not_a_login_edit() {
+        pc_only_edit_after_a_phone_edit(|f| f.sequence = Some("{PASSWORD}".into()));
     }
 
     #[test]
