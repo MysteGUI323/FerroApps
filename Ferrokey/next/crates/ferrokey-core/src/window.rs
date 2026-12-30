@@ -1,6 +1,6 @@
 //! Which logins belong to the window that is in focus.
 
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use uuid::Uuid;
 
 use crate::entry::{Entry, MatchRule};
@@ -62,9 +62,13 @@ fn exe_matches(rule_exe: &str, win: &WindowInfo) -> bool {
     }
 }
 
+fn title_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern).case_insensitive(true).build()
+}
+
 fn title_matches(rule_title: &str, title: &str) -> bool {
     if let Some(pat) = rule_title.strip_prefix("re:") {
-        RegexBuilder::new(pat).case_insensitive(true).build().map(|re| re.is_match(title)).unwrap_or(false)
+        title_regex(pat).map(|re| re.is_match(title)).unwrap_or(false)
     } else {
         title.to_lowercase().contains(&rule_title.to_lowercase())
     }
@@ -75,6 +79,26 @@ fn is_blank(rule: &MatchRule) -> bool {
     let exe = |e: &String| e.trim().to_lowercase().trim_end_matches(".exe").trim().is_empty();
     let title = |t: &String| t.strip_prefix("re:").unwrap_or(t).trim().is_empty();
     rule.exe.as_ref().is_some_and(exe) || rule.title.as_ref().is_some_and(title)
+}
+
+/// Why a rule can never match. The messages don't quote the rule.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub enum RuleError {
+    #[error("a rule needs a program, a window title, or both, and neither may be blank")]
+    Blank,
+    #[error("the window title in a rule isn't a valid regular expression")]
+    BadRegex,
+}
+
+/// Ask before saving a new rule.
+pub fn check_rule(rule: &MatchRule) -> Result<(), RuleError> {
+    if is_blank(rule) || (rule.exe.is_none() && rule.title.is_none()) {
+        return Err(RuleError::Blank);
+    }
+    match rule.title.as_ref().and_then(|t| t.strip_prefix("re:")) {
+        Some(pattern) => title_regex(pattern).map(|_| ()).map_err(|_| RuleError::BadRegex),
+        None => Ok(()),
+    }
 }
 
 /// Score of the parts of a rule that we understand (0 = no match). An exe match is worth more than a title match,
@@ -364,6 +388,23 @@ mod tests {
         // The newer rule would rank it higher than we can vouch for, so ask.
         e.rules.push(newer(both()));
         assert_eq!(found(&[e]), (vec![(160, false)], None));
+    }
+
+    #[test]
+    fn rules_that_can_never_match_are_told_apart() {
+        for good in [exe_rule("a.exe"), title_rule("(Steam"), title_rule("re:^(Steam|Epic)$")] {
+            assert_eq!(check_rule(&good), Ok(()), "{good}");
+        }
+        for bad in [
+            MatchRule::default(),
+            exe_rule(" "),
+            title_rule("re:"),
+            MatchRule { title: Some("A".into()), ..exe_rule("") },
+        ] {
+            assert_eq!(check_rule(&bad), Err(RuleError::Blank), "{bad}");
+        }
+        assert_eq!(check_rule(&title_rule("re:(zebra")), Err(RuleError::BadRegex));
+        assert!(!RuleError::BadRegex.to_string().contains("zebra"));
     }
 
     #[test]

@@ -344,6 +344,8 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
