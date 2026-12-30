@@ -69,6 +69,7 @@ impl Store {
 
     /// Change the data and save it. If that fails, or `f` panics, nothing has changed.
     /// If another program changed the file, its version is loaded, nothing is saved and `f` may not have run.
+    /// Whatever `f` alters is saved, even if it then returns an error of its own: decide before altering.
     pub fn change<R>(&mut self, f: impl FnOnce(&mut VaultData) -> R) -> Result<R, StoreError> {
         let mut next = self.copy()?;
         let result = f(&mut next.data);
@@ -186,6 +187,8 @@ impl Temp {
     pub(crate) fn replace(mut self, target: &Path) -> io::Result<()> {
         fs::rename(&self.path, target).map_err(naming(target))?;
         self.in_place = true;
+        // Also flushes the renaming, so a power cut now is less likely to undo it. It has happened either way.
+        let _ = self.file.sync_all();
         Ok(())
     }
 }
@@ -465,7 +468,28 @@ mod tests {
     }
 
     #[test]
-    fn a_missingfile_is_not_recreated() {
+    fn a_file_lost_or_damaged_during_the_save_is_left_alone() {
+        for theirs in [None, Some(b"rubbish")] {
+            let (dir, mut s) = store_with("A");
+            let path = dir.path().join("vault.fkv");
+            let known = fs::read(&path).unwrap();
+            let sealed = s.vault.seal().unwrap();
+            let ours = s.prepare(&sealed).unwrap();
+            match theirs {
+                None => fs::remove_file(&path).unwrap(),
+                Some(bytes) => fs::write(&path, bytes).unwrap(),
+            }
+            let e = s.swap(ours).unwrap_err();
+            assert!(matches!((theirs, &e), (None, StoreError::Missing(_)) | (Some(_), StoreError::Vault(_))), "{e:?}");
+            assert_eq!(titles(s.data()), ["A"]);
+            let mut left = vec![("vault.bak".to_string(), known)];
+            left.extend(theirs.map(|b| ("vault.fkv".to_string(), b.to_vec())));
+            assert_eq!(files(&dir), left);
+        }
+    }
+
+    #[test]
+    fn a_missing_file_is_not_recreated() {
         let (dir, mut s) = store_with("A");
         fs::remove_file(dir.path().join("vault.fkv")).unwrap();
         let before = files(&dir);

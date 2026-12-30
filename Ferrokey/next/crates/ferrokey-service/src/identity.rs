@@ -20,7 +20,20 @@ pub fn data_dir() -> Option<PathBuf> {
 
 /// The real Ferrokey's folder, which a trial build must stay out of.
 pub(crate) fn real_dir() -> Option<PathBuf> {
+    #[cfg(all(test, feature = "trial"))]
+    if let Some(pretended) = REAL_DIR.with_borrow(Clone::clone) {
+        return Some(pretended);
+    }
     dirs::data_dir().map(|d| d.join(REAL_APP))
+}
+
+#[cfg(all(test, feature = "trial"))]
+thread_local!(static REAL_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) });
+
+/// For this test only, so none has to go near the actual one.
+#[cfg(all(test, feature = "trial"))]
+pub(crate) fn pretend_real_dir(dir: &std::path::Path) {
+    REAL_DIR.set(Some(dir.into()));
 }
 
 /// Without the leading `\\.\pipe\`.
@@ -47,15 +60,20 @@ fn data_dir_from(test_dir: Option<OsString>, roaming: Option<PathBuf>) -> Option
 
 /// Every test folder gets names of its own, so tests don't talk to each other or to a running tray.
 fn name(base: &str, user: &str, test_dir: Option<&OsStr>) -> String {
-    let user: String = user.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-    let mut name = format!("{base}-{user}");
+    let plain: String = user.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    let mut name = format!("{base}-{plain}");
+    // Without it, everyone whose name has no plain letters at all would share one pipe.
+    if plain != user {
+        name = format!("{name}-{}", short_hash(user.to_lowercase().as_bytes()));
+    }
     if let Some(dir) = test_dir {
-        name.push('-');
-        for b in &Sha256::digest(dir.as_encoded_bytes())[..8] {
-            name.push_str(&format!("{b:02x}"));
-        }
+        name = format!("{name}-{}", short_hash(dir.as_encoded_bytes()));
     }
     name
+}
+
+fn short_hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -100,7 +118,17 @@ mod tests {
 
     #[test]
     fn names_are_plain_and_differ() {
-        assert_eq!(name(APP, r"Zoë \ D'Arc_1-2", None), format!("{APP}-ZoDArc_1-2"));
+        assert_eq!(name(APP, "Bob_1-2", None), format!("{APP}-Bob_1-2"));
+        // Two people whose names lose the same letters must not end up with the same pipe.
+        let mut all: Vec<_> = ["Иван", "Олег", "Zoë", "Zoé", "Zo", "", "John Smith", "JohnSmith"]
+            .map(|user| name(APP, user, None))
+            .into();
+        assert!(all.iter().all(|n| n.is_ascii() && !n.contains(' ')), "{all:?}");
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 8, "{all:?}");
+        // Windows user names ignore case.
+        assert_eq!(name(APP, "Иван", None), name(APP, "иван", None));
         for n in [pipe_name(), mutex_name()] {
             assert!(n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "{n}");
         }

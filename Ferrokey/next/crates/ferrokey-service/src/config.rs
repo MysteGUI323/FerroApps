@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::identity;
 use crate::store::{Temp, naming};
 
+const DAMAGED: &str = "config.json.damaged";
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -30,8 +32,8 @@ pub struct Config {
     unread: Unread,
 }
 
-/// Set when config.json was there but couldn't be read. It may be fine again by the time we save, so
-/// it's put aside even then. Copies share this: once it's aside, none of them may do it again.
+/// Set when config.json was there but couldn't be read, so these are only defaults. Cleared once they're
+/// saved. Copies share it, or a later save by one of them would take our own new file for the unread one.
 #[derive(Clone, Default)]
 struct Unread(Arc<AtomicBool>);
 
@@ -77,53 +79,83 @@ pub enum VaultPathError {
     Real(PathBuf),
     #[error("can't tell where {0} leads: {1}")]
     Unknown(PathBuf, io::Error),
+    #[error(
+        "the settings in {0} couldn't be read, so the vault may be somewhere else. Repair config.json (a copy may be \
+         in config.json.damaged) or, to start fresh, delete the damaged file; then restart Ferrokey"
+    )]
+    SettingsLost(PathBuf),
 }
 
 impl Config {
-    /// Defaults if there's no file, or none that can be read. `save` puts such a file aside first.
+    /// Defaults if there's no file, or none that can be read. Then `vault_path` won't offer a new vault,
+    /// so ask it before anything else. A trial build doesn't even look in the real Ferrokey's folder.
     pub fn load(dir: &Path) -> Self {
-        match read(&dir.join("config.json")) {
+        let path = dir.join("config.json");
+        match refuse_real(&path).map_err(io::Error::other).and_then(|()| read(&path)) {
             Ok(found) => found.unwrap_or_default(),
             Err(_) => Self { unread: Unread(Arc::new(true.into())), ..Self::default() },
         }
     }
 
+    /// A damaged file is first renamed to config.json.damaged. An error, and nothing written, if the file can't be
+    /// read now, or if it couldn't when it was loaded but is fine after all.
     pub fn save(&self, dir: &Path) -> io::Result<()> {
         let path = dir.join("config.json");
+        refuse_real(&path).map_err(io::Error::other)?;
         let json = serde_json::to_vec_pretty(self)?;
         fs::create_dir_all(dir).map_err(naming(dir))?;
         let new = Temp::write(path.with_extension("tmp"), &json)?;
-        // Checked again, because it may have been damaged since it was loaded.
-        let put_aside = self.unread.0.load(Ordering::Relaxed) || read(&path).is_err();
-        let aside = dir.join("config.json.damaged");
-        if put_aside {
-            match fs::rename(&path, &aside) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(naming(&path)(e)),
-                _ => self.unread.0.store(false, Ordering::Relaxed),
+        // Looked at again, because it may have changed since it was loaded.
+        match read(&path) {
+            Ok(Some(_)) if self.unread.0.load(Ordering::Relaxed) => {
+                let e =
+                    "the settings couldn't be read when Ferrokey started, so they weren't changed; restart Ferrokey";
+                return Err(naming(&path)(io::Error::other(e)));
             }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                fs::rename(&path, dir.join(DAMAGED)).map_err(naming(&path))?
+            }
+            Err(e) => return Err(naming(&path)(e)),
         }
-        new.replace(&path)
+        new.replace(&path)?;
+        self.unread.0.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The vault file: the configured one, or `vault.fkv` in `dir`.
     /// A trial build refuses anything in the real Ferrokey's folder.
     pub fn vault_path(&self, dir: &Path) -> Result<PathBuf, VaultPathError> {
         let path = self.vault_path.clone().unwrap_or_else(|| dir.join("vault.fkv"));
-        if identity::TRIAL {
-            let no_folder = || VaultPathError::Unknown(path.clone(), io::Error::other("no app data folder"));
-            refuse_inside(&path, &identity::real_dir().ok_or_else(no_folder)?)?;
+        refuse_real(&path)?;
+        // Lost settings may have said the vault is elsewhere. Without this, a new, empty one would be offered here.
+        let lost = || self.unread.0.load(Ordering::Relaxed) || !matches!(dir.join(DAMAGED).try_exists(), Ok(false));
+        if self.vault_path.is_none() && !matches!(path.try_exists(), Ok(true)) && lost() {
+            return Err(VaultPathError::SettingsLost(dir.into()));
         }
         Ok(path)
     }
 }
 
-/// None = there's no file.
+/// None = there's no file. `InvalidData` = it can be read, but it's damaged.
 fn read(path: &Path) -> io::Result<Option<Config>> {
-    match fs::read(path) {
-        Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Notepad may put a byte order mark in front.
+    let json = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    serde_json::from_slice(json).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// In a trial build, an error if `path` is in the real Ferrokey's folder.
+fn refuse_real(path: &Path) -> Result<(), VaultPathError> {
+    if !identity::TRIAL {
+        return Ok(());
     }
+    let no_folder = || VaultPathError::Unknown(path.into(), io::Error::other("no app data folder"));
+    refuse_inside(path, &identity::real_dir().ok_or_else(no_folder)?)
 }
 
 /// An error if `path` is in the folder `real`, or if that can't be told.
@@ -174,6 +206,13 @@ mod tests {
 
     fn read(dir: &TempDir, name: &str) -> String {
         fs::read_to_string(dir.path().join(name)).unwrap()
+    }
+
+    fn names(dir: &TempDir) -> Vec<String> {
+        let mut all: Vec<_> =
+            fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
     }
 
     /// `link` leads to `target`, as a folder link (junction). Needs no admin rights.
@@ -250,24 +289,96 @@ mod tests {
     }
 
     #[test]
-    fn settings_that_were_unreadable_for_a_moment_are_put_aside() {
+    fn settings_that_were_unreadable_at_start_are_never_replaced() {
         let good = r#"{"lock_minutes":3}"#;
         let dir = with_file(good);
         let held = OpenOptions::new().read(true).share_mode(0).open(dir.path().join("config.json")).unwrap();
         let c = Config::load(dir.path());
         assert_eq!(c, Config::default());
-        // Still held: nothing can be put aside, so nothing is written.
         assert!(c.save(dir.path()).is_err());
         drop(held);
-        assert_eq!(read(&dir, "config.json"), good);
 
-        let copy = c.clone();
+        // Readable by now, and nothing wrong with it.
+        for c in [&c, &c.clone()] {
+            let e = c.save(dir.path()).unwrap_err().to_string();
+            assert!(e.contains("restart Ferrokey"), "{e}");
+        }
+        assert_eq!(names(&dir), ["config.json"]);
+        assert_eq!(read(&dir, "config.json"), good);
+        assert_eq!(Config::load(dir.path()).lock_minutes, 3);
+    }
+
+    #[test]
+    fn settings_held_during_a_save_are_left_alone() {
+        // They can't be looked at, so they may be fine. Moving them would be allowed here.
+        const FILE_SHARE_DELETE: u32 = 4;
+        let good = r#"{"lock_minutes":3}"#;
+        let dir = with_file(good);
+        let c = Config::load(dir.path());
+        let path = dir.path().join("config.json");
+        let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(path).unwrap();
+        assert!(c.save(dir.path()).is_err());
+        drop(held);
+        assert_eq!((names(&dir), read(&dir, "config.json").as_str()), (vec!["config.json".into()], good));
         c.save(dir.path()).unwrap();
-        assert_eq!(read(&dir, "config.json.damaged"), good);
-        // Neither this one nor a copy does it again: that would replace it with our own file.
+    }
+
+    #[test]
+    fn deleting_a_damaged_file_starts_fresh() {
+        let dir = with_file("damaged");
+        let c = Config::load(dir.path());
+        fs::remove_file(dir.path().join("config.json")).unwrap();
         c.save(dir.path()).unwrap();
-        copy.save(dir.path()).unwrap();
-        assert_eq!(read(&dir, "config.json.damaged"), good);
+        c.save(dir.path()).unwrap();
+        assert_eq!(names(&dir), ["config.json"]);
+        assert!(c.vault_path(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_accepted() {
+        // Notepad can put one in front when someone edits the file by hand.
+        let dir = with_file("\u{feff}{\"lock_minutes\":3,\"vault_path\":\"D:\\\\mine.fkv\"}");
+        let c = Config::load(dir.path());
+        assert_eq!((c.lock_minutes, c.vault_path.as_deref()), (3, Some(Path::new("D:\\mine.fkv"))));
+        c.save(dir.path()).unwrap();
+        assert_eq!(names(&dir), ["config.json"]);
+        assert_eq!(Config::load(dir.path()), c);
+    }
+
+    #[test]
+    fn no_new_vault_is_offered_when_the_settings_were_lost() {
+        let lost = |c: &Config, dir: &TempDir| match c.vault_path(dir.path()) {
+            Err(e @ VaultPathError::SettingsLost(_)) => {
+                let e = e.to_string();
+                assert!(e.contains("config.json.damaged") && e.contains("somewhere else"), "{e}");
+                true
+            }
+            _ => false,
+        };
+        // Damaged, and no vault in the usual place: before a save, after it, and the next time Ferrokey starts.
+        let dir = with_file(r#"{"vault_path":"D:\\mine.fkv","lock_min"#);
+        let mut c = Config::load(dir.path());
+        assert!(lost(&c, &dir));
+        c.save(dir.path()).unwrap();
+        assert!(lost(&c, &dir) && lost(&Config::load(dir.path()), &dir));
+        // Knowing the location, or finding a vault in the usual place, settles it.
+        c.vault_path = Some(dir.path().join("mine.fkv"));
+        assert_eq!(c.vault_path(dir.path()).unwrap(), dir.path().join("mine.fkv"));
+        fs::write(dir.path().join("vault.fkv"), "").unwrap();
+        assert_eq!(Config::load(dir.path()).vault_path(dir.path()).unwrap(), dir.path().join("vault.fkv"));
+
+        // A vault in the usual place, damaged settings not yet put aside.
+        let dir = with_file("damaged");
+        fs::write(dir.path().join("vault.fkv"), "").unwrap();
+        assert_eq!(Config::load(dir.path()).vault_path(dir.path()).unwrap(), dir.path().join("vault.fkv"));
+
+        // Fine, but held when Ferrokey started.
+        let dir = with_file("{}");
+        let held = OpenOptions::new().read(true).share_mode(0).open(dir.path().join("config.json")).unwrap();
+        let c = Config::load(dir.path());
+        drop(held);
+        assert!(lost(&c, &dir));
+        assert!(!lost(&Config::load(dir.path()), &dir));
     }
 
     #[test]
@@ -297,16 +408,35 @@ mod tests {
         assert_eq!(c.vault_path(Path::new("C:\\unused")).unwrap(), other);
     }
 
-    /// Looks only at where the real folder is, at nothing in it.
     #[test]
     #[cfg(feature = "trial")]
-    fn trial_refuses_the_real_folder() {
+    fn trial_stays_out_of_the_real_folder() {
         let dir = tempdir().unwrap();
-        let real = identity::real_dir().unwrap();
-        let c = Config { vault_path: Some(real.join("made-up-name.fkv")), ..Default::default() };
-        assert!(matches!(c.vault_path(dir.path()), Err(VaultPathError::Real(_))));
-        // The data folder itself could be a link to the real one.
-        assert!(matches!(Config::default().vault_path(&real.join("made-up")), Err(VaultPathError::Real(_))));
+        let (real, link) = (dir.path().join("ferrokey"), dir.path().join("link"));
+        fs::create_dir(&real).unwrap();
+        junction(&link, &real);
+        identity::pretend_real_dir(&real);
+        let good = r#"{"lock_minutes":3}"#;
+        fs::write(real.join("config.json"), good).unwrap();
+        fs::write(real.join("vault.fkv"), "").unwrap();
+
+        // The vault setting points there.
+        let c = Config { vault_path: Some(real.join("vault.fkv")), ..Default::default() };
+        assert!(matches!(c.vault_path(&dir.path().join("ferrokey-trial")), Err(VaultPathError::Real(_))));
+
+        // The data folder itself is the real one, or a link to it.
+        for data in [&real, &link] {
+            let c = Config::load(data);
+            assert_eq!(c, Config::default(), "the real settings aren't read");
+            assert!(matches!(c.vault_path(data), Err(VaultPathError::Real(_))));
+            for c in [c, Config::default()] {
+                let e = c.save(data).unwrap_err().to_string();
+                assert!(e.contains("trial"), "{e}");
+            }
+            assert!(Config::default().save(&data.join("new")).is_err());
+        }
+        assert_eq!(fs::read_to_string(real.join("config.json")).unwrap(), good);
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 2);
     }
 
     #[test]
