@@ -10,6 +10,7 @@ use ferrokey_core::edit::{self, Fields, Put};
 use ferrokey_core::entry::{Entry, MatchRule, VaultData};
 use ferrokey_core::import::{self, ImportReport};
 use ferrokey_core::sequence;
+use ferrokey_core::site::page_host;
 use ferrokey_core::vault::{KdfParams, VaultError};
 use ferrokey_core::window::{self, WindowInfo};
 use zeroize::Zeroizing;
@@ -487,12 +488,12 @@ fn summary(e: &Entry) -> Summary {
     }
 }
 
-/// `https://user:password@host/x` as `https://host/x`.
+/// A link with an `@` may hold a name and password, so of that only the host is shown, or nothing.
 fn without_password(url: &str) -> String {
-    let start = url.find("://").map_or(0, |i| i + 3);
-    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |i| start + i);
-    let host = url[start..end].rfind('@').map_or(start, |i| start + i + 1);
-    [&url[..start], &url[host..]].concat()
+    let Some((before, _)) = url.rsplit_once('@') else { return url.into() };
+    // With one of these before the last `@`, what looks like the host may be part of the name or password.
+    let host_follows = before.split_once("://").is_some_and(|(_, user)| !user.contains(['/', '?', '#']));
+    if host_follows { page_host(url).unwrap_or_default() } else { String::new() }
 }
 
 /// Read and understand an export: the first half of `Import`. It may take as long as the drive likes, so the

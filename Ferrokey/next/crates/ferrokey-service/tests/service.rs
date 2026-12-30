@@ -504,22 +504,40 @@ fn lists_hold_no_secrets() {
     let all = summaries(r);
     let a = &all[0];
     assert_eq!((a.id, a.title.as_str(), a.login_name.as_str(), a.group.as_str()), (id, "A", "alice", "Work"));
-    assert_eq!((a.url.as_str(), &a.rules, a.has_totp), ("https://a.example/x?y=@z", &vec![exe_rule("a.exe")], true));
+    assert_eq!((a.url.as_str(), &a.rules, a.has_totp), ("", &vec![exe_rule("a.exe")], true));
     // Finding it by its password would give that away too.
     assert_eq!(titles(s.handle(c, list("zebra"), now)), [""; 0]);
 
+    // With an `@` it's the host or nothing: a password typed into a link can hold any sign.
     for (saved, shown) in [
-        ("https://me@a.example:8080", "https://a.example:8080"),
-        ("bob:zebra@a.example/x", "a.example/x"),
-        ("https://bob:ze@bra@a.example", "https://a.example"),
-        ("https://a.example/@bob", "https://a.example/@bob"),
-        ("https://a.example?to=me@b.example", "https://a.example?to=me@b.example"),
-        ("https://a.example#@", "https://a.example#@"),
         ("a.example", "a.example"),
+        ("https://a.example/x?y=z#w", "https://a.example/x?y=z#w"),
+        ("https://bob:zebra@a.example/x?y=z", "a.example"),
+        ("https://bob@a.example:8080", "a.example"),
+        ("https://bob:ze@bra@a.example", "a.example"),
+        ("https://bob:zebra@a.example/x?y=@z", ""),
+        ("bob:zebra@a.example/x", ""),
+        ("bob:zebra@a.example/login?next=https://b.example", ""),
+        ("//bob:zebra@a.example/x", ""),
+        ("https:/bob:zebra@a.example", ""),
+        ("https://bob:ze/bra@a.example", ""),
+        ("https://bob:ze#bra@a.example", ""),
+        ("https://bob:ze?bra@a.example", ""),
+        (r"https://bob:ze\bra@a.example", ""),
+        ("https://bob:z@ze/bra@a.example", ""),
+        ("https://bob:zebra@", ""),
+        ("https://a.example/@bob", ""),
+        ("https://a.example?to=bob@b.example", ""),
+        ("https://a.example#@", ""),
     ] {
         outside(&dir, |d| d.entries[0].urls = vec![saved.into()]);
-        assert_eq!(summaries(s.handle(c, list(""), now))[0].url, shown);
+        assert_eq!(summaries(s.handle(c, list(""), now))[0].url, shown, "{saved}");
+        for secret in ["bob", "zebra", "ze", "bra"] {
+            assert_eq!(titles(s.handle(c, list(secret), now)), [""; 0], "{secret} in {saved}");
+        }
     }
+    outside(&dir, |d| d.entries[0].urls = vec!["https://bob:zebra@a.example/x".into()]);
+    assert_eq!(titles(s.handle(c, list("a.example"), now)), ["A"]);
 }
 
 #[test]
