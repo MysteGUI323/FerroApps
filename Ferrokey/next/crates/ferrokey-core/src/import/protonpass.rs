@@ -183,7 +183,7 @@ fn parse_json(bytes: &[u8], include_trash: bool, now: i64) -> Result<ImportRepor
             let mut e = Entry::new(s(meta, "name"), now);
             e.group = vault_name.to_string();
             // Newer exports split username/email; older ones only have "username".
-            e.username = first_nonempty(&[s(content, "itemUsername"), s(content, "username")]);
+            e.username = first_nonempty(&[s(content, "itemUsername"), s(content, "username")]).to_string();
             e.email = s(content, "itemEmail").to_string();
             e.password = s(content, "password").to_string();
             e.totp = s(content, "totpUri").to_string();
@@ -200,8 +200,9 @@ fn parse_json(bytes: &[u8], include_trash: bool, now: i64) -> Result<ImportRepor
                 let value = &f["data"];
                 if s(f, "type") == "totp" {
                     let seed = first_nonempty(&[s(value, "totpUri"), s(value, "content")]);
+                    // Copied only when kept: a spare copy would be dropped unwiped.
                     if e.totp.is_empty() && !seed.is_empty() {
-                        e.totp = seed;
+                        e.totp = seed.to_string();
                         continue;
                     }
                 }
@@ -240,8 +241,8 @@ fn parse_json(bytes: &[u8], include_trash: bool, now: i64) -> Result<ImportRepor
     Ok(rep)
 }
 
-fn first_nonempty(opts: &[&str]) -> String {
-    opts.iter().find(|x| !x.is_empty()).copied().unwrap_or("").to_string()
+fn first_nonempty<'a>(opts: &[&'a str]) -> &'a str {
+    opts.iter().find(|x| !x.is_empty()).copied().unwrap_or("")
 }
 
 fn csv_error(e: csv::Error) -> ImportError {

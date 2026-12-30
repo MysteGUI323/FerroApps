@@ -6,41 +6,26 @@ pub use protonpass::{ImportError, ImportReport};
 
 use crate::entry::{Entry, VaultData};
 
+/// What an import did with each login. One that was only partly taken is in both `updated` and `kept`.
 #[derive(Debug, Default)]
 pub struct MergeStats {
     pub added: usize,
     pub updated: usize,
     /// Already the same as the export.
     pub unchanged: usize,
-    /// Differs from the export and was left as it is here.
+    /// The export had something for this login that wasn't taken.
     pub kept: usize,
 }
 
 /// Merge imported entries into the vault, so that no password or 2FA secret is lost unnoticed.
 ///
 /// Entries with the same `source` are the same login, and each is matched by one incoming entry
-/// at most, so two CSV rows that look alike both stay. A match only takes the export's values if
-/// the export is newer, except that an empty password or 2FA secret is always filled. Match rules and auto-type sequence are always yours.
+/// at most. Entries are only matched when it's certain which is which; the rest are added, so the
+/// order of the rows never matters. A match only takes the export's values if the export is newer,
+/// except that an empty password or 2FA secret is always filled. Match rules and auto-type
+/// sequence are always yours.
 pub fn merge(d: &mut VaultData, incoming: Vec<Entry>, now: i64) -> MergeStats {
-    // Closest matches first, over all rows, so the order of the rows doesn't decide who gets what.
-    let passes: [fn(&Entry, &Entry) -> bool; 3] = [same_contents, |a, b| a.password == b.password, |_, _| true];
-    let mut claimed = vec![false; d.entries.len()];
-    let mut matches = vec![None; incoming.len()];
-    for alike in passes {
-        for (new, found) in incoming.iter().zip(&mut matches) {
-            if found.is_some() || new.source.is_none() {
-                continue;
-            }
-            *found = (0..claimed.len()).find(|&i| {
-                let e = &d.entries[i];
-                !claimed[i] && e.source == new.source && alike(e, new)
-            });
-            if let Some(i) = *found {
-                claimed[i] = true;
-            }
-        }
-    }
-
+    let matches = pair(&d.entries, &incoming);
     let mut stats = MergeStats::default();
     for (mut new, found) in incoming.into_iter().zip(matches) {
         let Some(i) = found else {
@@ -59,16 +44,58 @@ pub fn merge(d: &mut VaultData, incoming: Vec<Entry>, now: i64) -> MergeStats {
             stats.unchanged += 1;
             continue;
         }
-        let changed = if new.modified > e.modified { take(e, new) } else { fill(e, new) };
+        let newer = new.modified > e.modified;
+        let (changed, left) = take(e, new, newer);
         if changed {
             // Counts as an edit made now, so phone sync doesn't undo it.
             e.touch(now);
             stats.updated += 1;
-        } else {
+        }
+        if left || !changed {
             stats.kept += 1;
         }
     }
     stats
+}
+
+/// For each incoming entry, the index of the login it is, if that's certain.
+fn pair(entries: &[Entry], incoming: &[Entry]) -> Vec<Option<usize>> {
+    let mut claimed = vec![false; entries.len()];
+    let mut matches = vec![None; incoming.len()];
+    let same_source = |a: &Entry, b: &Entry| a.source.is_some() && a.source == b.source;
+
+    // Identical ones first: it makes no difference which of two identical logins a row gets.
+    // Newest rows first, so rows that differ only in their time don't depend on their order either.
+    let mut newest_first: Vec<usize> = (0..incoming.len()).collect();
+    newest_first.sort_by_key(|&r| std::cmp::Reverse(incoming[r].modified));
+    for r in newest_first {
+        let new = &incoming[r];
+        matches[r] = (0..entries.len())
+            .find(|&i| !claimed[i] && same_source(&entries[i], new) && same_contents(&entries[i], new));
+        if let Some(i) = matches[r] {
+            claimed[i] = true;
+        }
+    }
+
+    // Then by password, then by source alone, each only where there's one row and one login to choose.
+    let passes: [fn(&Entry, &Entry) -> bool; 2] = [|a, b| a.password == b.password, |_, _| true];
+    for alike in passes {
+        for r in 0..incoming.len() {
+            let new = &incoming[r];
+            if matches[r].is_some() {
+                continue;
+            }
+            let fits = |other: &Entry| same_source(other, new) && alike(other, new);
+            let mut logins = (0..entries.len()).filter(|&i| !claimed[i] && fits(&entries[i]));
+            let (Some(i), None) = (logins.next(), logins.next()) else { continue };
+            let rows = incoming.iter().zip(&matches).filter(|(o, m)| m.is_none() && fits(o)).count();
+            if rows == 1 {
+                matches[r] = Some(i);
+                claimed[i] = true;
+            }
+        }
+    }
+    matches
 }
 
 /// Whether what an export carries is the same in both.
@@ -83,36 +110,33 @@ fn same_contents(a: &Entry, b: &Entry) -> bool {
         && a.group == b.group
 }
 
-/// Fill an empty password or 2FA secret, which loses nothing. True if `e` changed.
-fn fill(e: &mut Entry, mut new: Entry) -> bool {
-    let mut changed = false;
-    for (here, there) in [(&mut e.password, &mut new.password), (&mut e.totp, &mut new.totp)] {
-        if here.is_empty() && !there.is_empty() {
-            std::mem::swap(here, there);
-            changed = true;
-        }
-    }
-    changed
-}
-
-/// Take the values of `new`, except that an empty secret never replaces one. True if `e` changed.
-fn take(e: &mut Entry, mut new: Entry) -> bool {
-    let mut changed = false;
+/// Take what may be taken from `new`: everything if it's `newer`, though an empty secret never
+/// replaces one, and otherwise only a password or 2FA secret that's missing here.
+/// Returns whether `e` changed, and whether `new` had something that wasn't taken.
+fn take(e: &mut Entry, mut new: Entry, newer: bool) -> (bool, bool) {
+    let (mut changed, mut left) = (false, false);
     // Swapped, not copied: the replaced secret is wiped along with `new`.
-    macro_rules! swap_if {
-        ($wanted:expr, $($field:ident),*) => {$(
-            let wanted: fn(&Entry) -> bool = $wanted;
-            if e.$field != new.$field && wanted(&new) {
-                std::mem::swap(&mut e.$field, &mut new.$field);
-                changed = true;
+    macro_rules! field {
+        ($field:ident, $wanted:expr) => {
+            if e.$field != new.$field {
+                if $wanted {
+                    std::mem::swap(&mut e.$field, &mut new.$field);
+                    changed = true;
+                } else {
+                    left |= !new.$field.is_empty();
+                }
             }
-        )*};
+        };
     }
-    swap_if!(|_| true, title, username, email, urls, group);
-    swap_if!(|n| !n.password.is_empty(), password);
-    swap_if!(|n| !n.totp.is_empty(), totp);
-    swap_if!(|n| !n.notes.is_empty(), notes);
-    changed
+    field!(title, newer);
+    field!(username, newer);
+    field!(email, newer);
+    field!(urls, newer);
+    field!(group, newer);
+    field!(password, !new.password.is_empty() && (newer || e.password.is_empty()));
+    field!(totp, !new.totp.is_empty() && (newer || e.totp.is_empty()));
+    field!(notes, newer && !new.notes.is_empty());
+    (changed, left)
 }
 
 #[cfg(test)]
@@ -257,7 +281,7 @@ mod tests {
         old.modified = 100;
         let mut data = holding(old);
 
-        assert_eq!(counts(merge(&mut data, export(), 200)), (0, 1, 0, 0));
+        assert_eq!(counts(merge(&mut data, export(), 200)), (0, 1, 0, 1));
         let e = &data.entries[0];
         assert_eq!((e.totp.as_str(), e.password.as_str(), e.modified), ("SEED", "edited", 200));
 
@@ -272,10 +296,87 @@ mod tests {
             let mut data = holding(login("", "", "", 100));
             data.entries[0].username = "mine".into();
             let s = merge(&mut data, vec![login("pw", "seed", "note", modified)], 200);
-            assert_eq!(counts(s), (0, 1, 0, 0));
+            assert_eq!(counts(s), (0, 1, 0, 1));
             let e = &data.entries[0];
             assert_eq!((e.password.as_str(), e.totp.as_str(), e.notes.as_str()), ("pw", "seed", ""));
             assert_eq!((e.username.as_str(), e.modified), ("mine", 200));
+        }
+    }
+
+    #[test]
+    fn a_second_2fa_seed_left_in_the_export_is_reported() {
+        let json = br#"{"vaults": {"s": {"name": "V", "items": [{"itemId": "i", "modifyTime": 20,
+            "data": {"type": "login", "metadata": {"name": "A"}, "content": {"password": "pw"}, "extraFields": [
+              {"fieldName": "2FA", "type": "totp", "data": {"totpUri": "ONE"}},
+              {"fieldName": "Backup", "type": "totp", "data": {"totpUri": "TWO"}}]}}]}}}"#;
+        let export = || protonpass::parse("data.json", json, false, 30).unwrap().entries;
+        // As the old app stored it: neither seed.
+        let mut old = export().remove(0);
+        old.totp.clear();
+        old.notes.clear();
+        let mut data = holding(old);
+        assert_eq!(counts(merge(&mut data, export(), 200)), (0, 1, 0, 1));
+        assert_eq!((data.entries[0].totp.as_str(), data.entries[0].notes.as_str()), ("ONE", ""));
+    }
+
+    fn orders(rows: &[Entry]) -> Vec<Vec<Entry>> {
+        if rows.len() < 2 {
+            return vec![rows.to_vec()];
+        }
+        let mut all = Vec::new();
+        for (i, first) in rows.iter().enumerate() {
+            let mut rest = rows.to_vec();
+            rest.remove(i);
+            for mut order in orders(&rest) {
+                order.insert(0, first.clone());
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    fn secrets(d: &VaultData) -> Vec<(&str, &str, i64)> {
+        let mut all: Vec<_> = d.entries.iter().map(|e| (e.password.as_str(), e.totp.as_str(), e.modified)).collect();
+        all.sort();
+        all
+    }
+
+    /// In every order of the rows: every row is added beside what's here, and importing again changes nothing.
+    fn all_rows_are_added(here: &[Entry], rows: &[Entry]) {
+        let expected = VaultData { entries: [here, rows].concat(), ..Default::default() };
+        for first in orders(rows) {
+            let mut data = VaultData { entries: here.to_vec(), ..Default::default() };
+            assert_eq!(counts(merge(&mut data, first, 1000)), (rows.len(), 0, 0, 0));
+            assert_eq!(secrets(&data), secrets(&expected));
+            let before = data.clone();
+            for again in orders(rows) {
+                assert_eq!(counts(merge(&mut data, again, 2000)), (0, 0, rows.len(), 0));
+                assert!(data == before);
+            }
+        }
+    }
+
+    #[test]
+    fn rows_that_cannot_be_told_apart_never_overwrite() {
+        let edited = [login("edited", "", "", 200)];
+        let (one, two) = (login("one", "", "", 100), login("two", "", "", 300));
+        all_rows_are_added(&edited, &[one.clone(), two.clone()]);
+        all_rows_are_added(&edited, &[one.clone(), two.clone(), login("three", "", "", 150)]);
+        all_rows_are_added(&edited, &[login("one", "seed", "", 100), login("two", "", "", 100)]);
+        let here = [login("p", "totp0", "", 200)];
+        all_rows_are_added(&here, &[login("p", "totp1", "", 100), login("p", "totp2", "", 300)]);
+        // Two logins here, and a newer export with neither.
+        all_rows_are_added(&[one, two], &[login("three", "", "", 500)]);
+    }
+
+    #[test]
+    fn rows_alike_but_for_their_time_give_one_result() {
+        let here = vec![login("p", "", "first", 200), login("p", "", "second", 200)];
+        for rows in orders(&[login("p", "", "first", 100), login("p", "", "first", 300)]) {
+            let mut data = VaultData { entries: here.clone(), ..Default::default() };
+            let before = data.clone();
+            assert_eq!(counts(merge(&mut data, rows, 1000)), (0, 0, 1, 1));
+            assert!(data == before);
         }
     }
 
