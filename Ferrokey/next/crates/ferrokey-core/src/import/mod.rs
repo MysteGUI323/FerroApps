@@ -11,7 +11,7 @@ use crate::entry::{Entry, VaultData};
 pub struct MergeStats {
     pub added: usize,
     pub updated: usize,
-    /// Already the same as the export.
+    /// The export had nothing new: the same, or only empty where there's a value here.
     pub unchanged: usize,
     /// The export had something for this login that wasn't taken.
     pub kept: usize,
@@ -40,10 +40,6 @@ pub fn merge(d: &mut VaultData, incoming: Vec<Entry>, now: i64) -> MergeStats {
             continue;
         };
         let e = &mut d.entries[i];
-        if same_contents(e, &new) {
-            stats.unchanged += 1;
-            continue;
-        }
         let newer = new.modified > e.modified;
         let (changed, left) = take(e, new, newer);
         if changed {
@@ -51,8 +47,10 @@ pub fn merge(d: &mut VaultData, incoming: Vec<Entry>, now: i64) -> MergeStats {
             e.touch(now);
             stats.updated += 1;
         }
-        if left || !changed {
+        if left {
             stats.kept += 1;
+        } else if !changed {
+            stats.unchanged += 1;
         }
     }
     stats
@@ -64,14 +62,16 @@ fn pair(entries: &[Entry], incoming: &[Entry]) -> Vec<Option<usize>> {
     let mut matches = vec![None; incoming.len()];
     let same_source = |a: &Entry, b: &Entry| a.source.is_some() && a.source == b.source;
 
-    // Identical ones first: it makes no difference which of two identical logins a row gets.
+    // Identical ones first, and of those the oldest login. A fill can leave two alike but for their time, and
+    // claiming the one just dated now would leave the older one to be overwritten by another row.
     // Newest rows first, so rows that differ only in their time don't depend on their order either.
     let mut newest_first: Vec<usize> = (0..incoming.len()).collect();
     newest_first.sort_by_key(|&r| std::cmp::Reverse(incoming[r].modified));
     for r in newest_first {
         let new = &incoming[r];
         matches[r] = (0..entries.len())
-            .find(|&i| !claimed[i] && same_source(&entries[i], new) && same_contents(&entries[i], new));
+            .filter(|&i| !claimed[i] && same_source(&entries[i], new) && same_contents(&entries[i], new))
+            .min_by_key(|&i| entries[i].modified);
         if let Some(i) = matches[r] {
             claimed[i] = true;
         }
@@ -260,10 +260,10 @@ mod tests {
         let e = &data.entries[0];
         assert_eq!((e.password.as_str(), e.totp.as_str(), e.notes.as_str()), ("new", "seed", "note"));
 
-        // Only empty values differ: nothing to take, and you're told it was kept.
+        // Only empty values differ: the export has nothing for this login, newer or not.
         let before = data.clone();
-        for modified in [200, 900] {
-            assert_eq!(counts(merge(&mut data, vec![login("", "", "", modified)], 950)), (0, 0, 0, 1));
+        for modified in [0, 200, 900] {
+            assert_eq!(counts(merge(&mut data, vec![login("", "", "", modified)], 950)), (0, 0, 1, 0));
             assert!(data == before);
         }
     }
@@ -377,6 +377,21 @@ mod tests {
             let before = data.clone();
             assert_eq!(counts(merge(&mut data, rows, 1000)), (0, 0, 1, 1));
             assert!(data == before);
+        }
+    }
+
+    #[test]
+    fn logins_a_fill_made_alike_are_left_alone_by_the_next_import() {
+        let here = vec![login("p", "", "", 200), login("p", "s", "", 100)];
+        for rows in orders(&[login("q", "s", "", 150), login("p", "s", "", 150)]) {
+            let mut data = VaultData { entries: here.clone(), ..Default::default() };
+            assert_eq!(counts(merge(&mut data, rows.clone(), 1000)), (0, 1, 1, 1));
+            assert_eq!(secrets(&data), [("p", "s", 100), ("p", "s", 1000)]);
+            let before = data.clone();
+            for again in orders(&rows) {
+                assert_eq!(counts(merge(&mut data, again, 2000)), (0, 0, 1, 1));
+                assert!(data == before);
+            }
         }
     }
 
