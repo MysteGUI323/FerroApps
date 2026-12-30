@@ -3,8 +3,8 @@
 This is the new Ferrokey, rebuilt from the ground up. For now it's a trial that runs beside the Ferrokey you use
 every day, on a copy of your vault.
 
-It never touches your real vault. It has its own folder (`%APPDATA%\ferrokey-trial`) and refuses to open anything in
-the real one (`%APPDATA%\ferrokey`). Your own Ferrokey can keep running.
+It never touches your real vault. It has its own folder (`%APPDATA%\ferrokey-trial`) and refuses to open a vault
+anywhere else. Your own Ferrokey can keep running.
 
 ## What works
 
@@ -38,6 +38,12 @@ only to that app, so the trial wouldn't find your copy.
 New-Item -ItemType Directory -Force "$env:APPDATA\ferrokey-trial" | Out-Null; Copy-Item "$env:APPDATA\ferrokey\vault.fkv" "$env:APPDATA\ferrokey-trial\vault.fkv"
 ```
 
+Copy only `vault.fkv`, not `config.json`: your settings may name the place of your real vault, and then the trial won't
+start.
+
+If you moved your vault somewhere else, this command doesn't find it, or copies an old one that was left behind. Copy
+the vault you use to `%APPDATA%\ferrokey-trial\vault.fkv` yourself.
+
 Then, in this folder:
 
 ```powershell
@@ -52,12 +58,14 @@ with your real vault.
 | Command | What it does |
 |---|---|
 | `ferrokey list disc` | List the logins with "disc" in the title, name, group or link |
-| `ferrokey show Discord --reveal` | Show one login, with its password and 2FA code |
+| `ferrokey show Discord` | Show one login, with its password, 2FA code, notes and any password in a link hidden |
+| `ferrokey show Discord --reveal` | Show all of it |
 | `ferrokey add Example -u alice -g 24` | Add a login with a new 24-character password |
 | `ferrokey type Discord` | Type a login into the window you click within 3 seconds |
 | `ferrokey --help` | Show all commands |
 
-Every command asks for the master password. What you change here stays in the copy: your real vault doesn't get it.
+Every command that uses the vault asks for the master password. What you change here stays in the copy: your real vault
+doesn't get it.
 
 To start with an empty vault instead of a copy, run `ferrokey init`.
 

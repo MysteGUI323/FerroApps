@@ -85,6 +85,9 @@ pub enum Reply {
         exists: bool,
         locked: bool,
         vault: PathBuf,
+        /// The backup beside it, if there is one. Whether it can be opened isn't known.
+        #[serde(default)]
+        backup: Option<PathBuf>,
     },
     List(Vec<Summary>),
     Login {

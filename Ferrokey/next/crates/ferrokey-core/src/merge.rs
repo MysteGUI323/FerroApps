@@ -18,18 +18,6 @@ pub struct Report {
     pub conflicts: usize,
 }
 
-/// Same login details? Ignores times and the fields only the PC uses.
-pub(crate) fn same_login(a: &Entry, b: &Entry) -> bool {
-    a.title == b.title
-        && a.username == b.username
-        && a.email == b.email
-        && a.password == b.password
-        && a.urls == b.urls
-        && a.notes == b.notes
-        && a.totp == b.totp
-        && a.group == b.group
-}
-
 /// The phone can't edit linked programs or the auto-type sequence, so those always
 /// come from the PC: linking a program here never competes with an edit over there.
 fn keep_pc_fields(winner: &mut Entry, pc: &Entry) {
@@ -84,7 +72,7 @@ pub fn merge(pc: &mut VaultData, phone: &VaultData, last_sync: Option<i64>, now:
             }
             continue;
         };
-        if same_login(&mine, other) {
+        if mine.same_contents(other) {
             let was = mine.extra.clone();
             let mut e = mine;
             keep_unknown(&mut e.extra, &other.extra);

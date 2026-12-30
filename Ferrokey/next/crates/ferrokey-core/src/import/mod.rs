@@ -17,13 +17,13 @@ pub struct MergeStats {
     pub kept: usize,
 }
 
-/// Merge imported entries into the vault, so that no password or 2FA secret is lost unnoticed.
+/// Merge imported entries into the vault, so that nothing filled in here is lost unnoticed.
 ///
 /// Entries with the same `source` are the same login, and each is matched by one incoming entry
 /// at most. Entries are only matched when it's certain which is which; the rest are added, so the
 /// order of the rows never matters. A match only takes the export's values if the export is newer,
-/// except that an empty password or 2FA secret is always filled. Match rules and auto-type
-/// sequence are always yours.
+/// and never an empty one, except that an empty password or 2FA secret is always filled. Match rules
+/// and auto-type sequence are always yours.
 pub fn merge(d: &mut VaultData, incoming: Vec<Entry>, now: i64) -> MergeStats {
     let matches = pair(&d.entries, &incoming);
     let mut stats = MergeStats::default();
@@ -70,7 +70,7 @@ fn pair(entries: &[Entry], incoming: &[Entry]) -> Vec<Option<usize>> {
     for r in newest_first {
         let new = &incoming[r];
         matches[r] = (0..entries.len())
-            .filter(|&i| !claimed[i] && same_source(&entries[i], new) && same_contents(&entries[i], new))
+            .filter(|&i| !claimed[i] && same_source(&entries[i], new) && entries[i].same_contents(new))
             .min_by_key(|&i| entries[i].modified);
         if let Some(i) = matches[r] {
             claimed[i] = true;
@@ -98,19 +98,7 @@ fn pair(entries: &[Entry], incoming: &[Entry]) -> Vec<Option<usize>> {
     matches
 }
 
-/// Whether what an export carries is the same in both.
-fn same_contents(a: &Entry, b: &Entry) -> bool {
-    a.title == b.title
-        && a.username == b.username
-        && a.email == b.email
-        && a.password == b.password
-        && a.urls == b.urls
-        && a.notes == b.notes
-        && a.totp == b.totp
-        && a.group == b.group
-}
-
-/// Take what may be taken from `new`: everything if it's `newer`, though an empty secret never
+/// Take what may be taken from `new`: everything if it's `newer`, though an empty value never
 /// replaces one, and otherwise only a password or 2FA secret that's missing here.
 /// Returns whether `e` changed, and whether `new` had something that wasn't taken.
 fn take(e: &mut Entry, mut new: Entry, newer: bool) -> (bool, bool) {
@@ -129,10 +117,10 @@ fn take(e: &mut Entry, mut new: Entry, newer: bool) -> (bool, bool) {
         };
     }
     field!(title, newer);
-    field!(username, newer);
-    field!(email, newer);
-    field!(urls, newer);
-    field!(group, newer);
+    field!(username, newer && !new.username.is_empty());
+    field!(email, newer && !new.email.is_empty());
+    field!(urls, newer && !new.urls.is_empty());
+    field!(group, newer && !new.group.is_empty());
     field!(password, !new.password.is_empty() && (newer || e.password.is_empty()));
     field!(totp, !new.totp.is_empty() && (newer || e.totp.is_empty()));
     field!(notes, newer && !new.notes.is_empty());
@@ -266,6 +254,33 @@ mod tests {
             assert_eq!(counts(merge(&mut data, vec![login("", "", "", modified)], 950)), (0, 0, 1, 0));
             assert!(data == before);
         }
+    }
+
+    #[test]
+    fn a_newer_export_never_empties_the_other_fields_either() {
+        let mut full = login("pw", "", "", 100);
+        (full.username, full.email, full.group) = ("u".into(), "u@a.example".into(), "Work".into());
+        full.urls = vec!["https://a.example".into()];
+        let mut data = holding(full.clone());
+        let before = data.clone();
+        // Nothing in the export was passed over, so nothing counts as kept.
+        assert_eq!(counts(merge(&mut data, vec![login("pw", "", "", 200)], 300)), (0, 0, 1, 0));
+        assert!(data == before);
+
+        // Along with something that is taken.
+        assert_eq!(counts(merge(&mut data, vec![login("new", "", "", 200)], 300)), (0, 1, 0, 0));
+        (full.password, full.modified) = ("new".into(), 300);
+        assert!(data.entries[0] == full);
+        let before = data.clone();
+        assert_eq!(counts(merge(&mut data, vec![login("new", "", "", 200)], 400)), (0, 0, 1, 0));
+        assert!(data == before);
+
+        // One that isn't empty still replaces what's here.
+        let mut other = login("new", "", "", 500);
+        (other.username, other.urls) = ("v".into(), vec!["https://b.example".into()]);
+        assert_eq!(counts(merge(&mut data, vec![other], 600)), (0, 1, 0, 0));
+        let e = &data.entries[0];
+        assert_eq!((e.username.as_str(), e.urls[0].as_str(), e.group.as_str()), ("v", "https://b.example", "Work"));
     }
 
     #[test]

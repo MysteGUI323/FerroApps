@@ -23,6 +23,9 @@ use zeroize::Zeroizing;
 
 use crate::entry::VaultData;
 
+/// The fewest characters a new master password may have.
+pub const MIN_PASSWORD: usize = 10;
+
 const MAGIC: &[u8; 4] = b"FKV1";
 const VERSION: u8 = 1;
 const SALT_LEN: usize = 16;

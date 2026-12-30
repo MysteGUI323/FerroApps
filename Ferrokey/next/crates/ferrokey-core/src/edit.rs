@@ -5,7 +5,6 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::entry::{DEFAULT_SEQUENCE, Entry, MatchRule, VaultData};
-use crate::merge::same_login;
 
 /// The parts of a login you can edit.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -120,7 +119,7 @@ pub fn put(data: &mut VaultData, id: Uuid, before: Option<&Fields>, after: &Fiel
     }
     // Only for what the phone has too. A new link or sequence mustn't count as newer
     // than a password changed on the phone.
-    if !same_login(current, &e) {
+    if !current.same_contents(&e) {
         e.touch(now);
     }
     *current = e;

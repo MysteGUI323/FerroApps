@@ -9,19 +9,23 @@ use std::{env, thread};
 use anyhow::{Context, Result, anyhow, bail};
 use ferrokey_os::{pipe, program};
 use ferrokey_service::identity;
-use ferrokey_service::proto::{Envelope, MAX_LINE, Reader, Reply, Request, Response, Summary, read_line, to_line};
+use ferrokey_service::proto::{
+    Code, Envelope, MAX_LINE, Reader, Reply, Request, Response, Summary, read_line, to_line,
+};
 use uuid::Uuid;
 
 /// How long the tray program may take to start.
 const STARTING: Duration = Duration::from_secs(8);
 /// If it ends at once, another copy was probably just starting, and that one answers soon.
-const OTHER_COPY: Duration = Duration::from_secs(1);
+const OTHER_COPY: Duration = Duration::from_secs(3);
 
 pub struct Client {
     /// The same connection twice. Unbuffered both ways: only `Reader` wipes what passes through.
     requests: File,
     answers: Reader<File>,
     last_id: u64,
+    /// The master password was accepted on this connection.
+    signed_in: bool,
 }
 
 impl Client {
@@ -33,7 +37,7 @@ impl Client {
 
     fn over(conn: File) -> Result<Self> {
         let answers = Reader::new(conn.try_clone().context("can't use the connection to Ferrokey")?);
-        Ok(Self { requests: conn, answers, last_id: 0 })
+        Ok(Self { requests: conn, answers, last_id: 0, signed_in: false })
     }
 
     /// The error says it if a change may have been saved all the same.
@@ -46,6 +50,7 @@ impl Client {
                 | Request::Import { .. }
                 | Request::ChangePassword { .. }
         );
+        let signs_in = matches!(r, Request::Create { .. } | Request::Auth { .. });
         let lost = |why: &str| match change {
             true => anyhow!("{why}. The change may or may not have been saved: check before you run this again"),
             false => anyhow!("{why}; please try again"),
@@ -61,9 +66,19 @@ impl Client {
         let answer = self.requests.write_all(&line).and_then(|()| read_line(&mut self.answers, usize::MAX));
         let Ok(Some(answer)) = answer else { return Err(lost("the connection to Ferrokey broke off")) };
         match serde_json::from_slice::<Envelope<Response>>(&answer) {
-            Ok(Envelope { id: of, body: Ok(reply) }) if of == id => Ok(reply),
+            Ok(Envelope { id: of, body: Ok(reply) }) if of == id => {
+                self.signed_in |= signs_in;
+                Ok(reply)
+            }
             // 0: it couldn't even read the request.
-            Ok(Envelope { id: of, body: Err(failure) }) if of == id || of == 0 => Err(anyhow!(failure.message)),
+            Ok(Envelope { id: of, body: Err(failure) }) if of == id || of == 0 => match failure.code {
+                // The password was given, so the message, which asks for it, would only confuse.
+                Code::NotAllowed | Code::Locked if self.signed_in => {
+                    let saved = if change { "; nothing was saved" } else { "" };
+                    Err(anyhow!("Ferrokey was locked meanwhile{saved}. Run the command again."))
+                }
+                _ => Err(anyhow!(failure.message)),
+            },
             _ => Err(lost("Ferrokey's answer wasn't complete, or its programs are from different versions")),
         }
     }
@@ -115,10 +130,11 @@ pub fn short(id: Uuid) -> String {
     id.simple().to_string()[..8].to_string()
 }
 
-/// Find one login by the start of its id or its exact title, in any case.
+/// Find one login by the start of its id, with or without hyphens, or its exact title. All in any case.
 pub fn resolve<'a>(all: &'a [Summary], needle: &str) -> Result<&'a Summary> {
     let n = needle.to_lowercase();
-    let fits = |s: &&Summary| s.id.simple().to_string().starts_with(&n) || s.title.to_lowercase() == n;
+    let id_fits = |id: Uuid| id.simple().to_string().starts_with(&n) || id.to_string().starts_with(&n);
+    let fits = |s: &&Summary| id_fits(s.id) || s.title.to_lowercase() == n;
     // Nothing at all would fit every id, and `rm` with an empty script variable would delete the only login.
     match all.iter().filter(|s| !n.is_empty() && fits(s)).collect::<Vec<_>>()[..] {
         [one] => Ok(one),
@@ -135,7 +151,8 @@ pub fn resolve<'a>(all: &'a [Summary], needle: &str) -> Result<&'a Summary> {
 mod tests {
     use std::io::Read;
 
-    use ferrokey_service::proto::{Code, Failure};
+    use ferrokey_service::proto::Failure;
+    use zeroize::Zeroizing;
 
     use super::*;
 
@@ -158,7 +175,11 @@ mod tests {
         for needle in ["abcd", "ABCD1111", "abcd1111000000000000000000000000", "discord", "DISCORD"] {
             assert_eq!(id(needle), Ok(all[0].id), "{needle}");
         }
-        for nothing in ["disc", "bcd", "abcd1112", " discord"] {
+        // As `show` prints it, whole or only the start.
+        for needle in ["abcd1111-0000-0000-0000-000000000000", "abcd1111-", "ABCD1111-0000-00"] {
+            assert_eq!(id(needle), Ok(all[0].id), "{needle}");
+        }
+        for nothing in ["disc", "bcd", "abcd1112", " discord", "-", "ab-cd", "abcd1111-0001"] {
             assert_eq!(id(nothing), Err(format!("no entry matches '{nothing}' (use `ferrokey list` to see ids)")));
         }
         assert!(resolve(&all[..1], "").is_err());
@@ -201,6 +222,33 @@ mod tests {
         assert_eq!(c.ask(delete()).unwrap_err().to_string(), "no such login");
         let mut c = client(move |_, conn| respond(&conn, 0, refusal("what?")));
         assert_eq!(c.ask(delete()).unwrap_err().to_string(), "what?");
+    }
+
+    #[test]
+    fn being_locked_out_after_signing_in_is_explained() {
+        let auth = || Request::Auth { password: Zeroizing::new("zebra".into()) };
+        for code in [Code::NotAllowed, Code::Locked] {
+            // Lets the client in once, and then refuses everything.
+            let name = format!("ferrokey-test-{}", Uuid::new_v4());
+            pipe::listen(&name, move |mut conn, _| {
+                let mut requests = Reader::new(conn.try_clone().unwrap());
+                while let Ok(Some(line)) = read_line(&mut requests, MAX_LINE) {
+                    let r: Envelope<Request> = serde_json::from_slice(&line).unwrap();
+                    let refusal = Failure { code, message: "the password is needed first".into() };
+                    let body = if matches!(r.body, Request::Auth { .. }) { Ok(Reply::Ok) } else { Err(refusal) };
+                    conn.write_all(&to_line(&Envelope { id: r.id, body }).unwrap()).unwrap();
+                }
+            })
+            .unwrap();
+            let mut c = Client::over(pipe::connect(&name, &env::current_exe().unwrap()).unwrap()).unwrap();
+            let mut refused = |r| c.ask(r).unwrap_err().to_string();
+            assert_eq!(refused(delete()), "the password is needed first");
+            c.ask(auth()).unwrap();
+            let mut refused = |r| c.ask(r).unwrap_err().to_string();
+            assert_eq!(refused(delete()), "Ferrokey was locked meanwhile; nothing was saved. Run the command again.");
+            let read = refused(Request::Get { id: Uuid::nil() });
+            assert_eq!(read, "Ferrokey was locked meanwhile. Run the command again.");
+        }
     }
 
     #[test]

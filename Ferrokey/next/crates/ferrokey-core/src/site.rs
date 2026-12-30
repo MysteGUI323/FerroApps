@@ -27,6 +27,32 @@ pub fn page_host(url: &str) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// A link with an `@` may hold a name and password, so of that only the host is shown, or nothing.
+pub fn without_password(url: &str) -> String {
+    let Some((before, after)) = url.rsplit_once('@') else { return url.into() };
+    // With one of these before the last `@`, what looks like the host may be part of the name or password.
+    let host_follows = before.split_once("://").is_some_and(|(_, user)| !user.contains(['/', '?', '#']));
+    let host = if host_follows {
+        page_host(url)
+    } else if after.contains('.') {
+        // Most likely the real host, so what comes before it is a name or password.
+        None
+    } else {
+        plain_host(url)
+    };
+    host.unwrap_or_default()
+}
+
+/// The host of a link whose `@` comes later, as in `https://medium.com/@name`. None unless a plain host name is all
+/// there is before the first `/`, `?` or `#`. With a port, `bob.smith:12/3@a.example` would show a user name.
+fn plain_host(url: &str) -> Option<String> {
+    let only = |s: &str, signs: &[char]| s.chars().all(|c| c.is_ascii_alphanumeric() || signs.contains(&c));
+    let (scheme, rest) = url.split_once("://")?;
+    let host = &rest[..rest.find(['/', '?', '#'])?];
+    let plain = !scheme.is_empty() && only(scheme, &['+', '.', '-']) && only(host, &['.', '-']) && host.contains('.');
+    if plain { page_host(&format!("https://{host}")) } else { None }
+}
+
 /// Same as `page_host`, but also accepts URLs saved without a scheme ("github.com/login").
 pub(crate) fn entry_host(url: &str) -> Option<String> {
     if url.contains("://") { page_host(url) } else { page_host(&format!("https://{url}")) }

@@ -158,6 +158,18 @@ impl Entry {
         if self.username.is_empty() { &self.email } else { &self.username }
     }
 
+    /// Same login details? Ignores times and the fields that phones and exports don't have.
+    pub(crate) fn same_contents(&self, other: &Entry) -> bool {
+        self.title == other.title
+            && self.username == other.username
+            && self.email == other.email
+            && self.password == other.password
+            && self.urls == other.urls
+            && self.notes == other.notes
+            && self.totp == other.totp
+            && self.group == other.group
+    }
+
     pub fn sequence(&self) -> &str {
         self.sequence.as_deref().unwrap_or(DEFAULT_SEQUENCE)
     }

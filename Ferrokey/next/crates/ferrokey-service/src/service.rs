@@ -10,16 +10,15 @@ use ferrokey_core::edit::{self, Fields, Put};
 use ferrokey_core::entry::{Entry, MatchRule, VaultData};
 use ferrokey_core::import::{self, ImportReport};
 use ferrokey_core::sequence;
-use ferrokey_core::site::page_host;
-use ferrokey_core::vault::{KdfParams, VaultError};
+use ferrokey_core::site::without_password;
+use ferrokey_core::vault::{KdfParams, MIN_PASSWORD, VaultError};
 use ferrokey_core::window::{self, WindowInfo};
 use zeroize::Zeroizing;
 
 use crate::config::Config;
 use crate::proto::{Code, Failure, Reply, Request, Response, Summary};
-use crate::store::{Store, StoreError};
+use crate::store::{self, Store, StoreError};
 
-const MIN_PASSWORD: usize = 10;
 const MAX_IMPORT_MIB: u64 = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +44,8 @@ pub struct Service {
     kdf: KdfParams,
     clients: HashMap<ClientId, Client>,
     last_client: u64,
+    /// Whose request is being answered: some advice only makes sense to one of them.
+    asking: Role,
     /// Open while the user has it unlocked or a command line is authorised, and no longer.
     store: Option<Store>,
     /// The open vault's file was gone when last looked at.
@@ -71,6 +72,7 @@ impl Service {
             kdf,
             clients: HashMap::new(),
             last_client: 0,
+            asking: Role::Window,
             store: None,
             was_missing: false,
             active: None,
@@ -98,7 +100,8 @@ impl Service {
         self.panic_if_asked("handle");
         // The PC may have slept since the last tick.
         self.end_idle(now);
-        match (req, self.client(c)?.role) {
+        self.asking = self.client(c)?.role;
+        match (req, self.asking) {
             (Request::Status, _) => self.status(),
             (Request::Create { password }, _) => self.create(c, &password, now),
             (Request::Unlock { password }, Role::Window) | (Request::Auth { password }, Role::Cli) => {
@@ -128,6 +131,7 @@ impl Service {
     /// May this caller use the vault now? Counts as using it.
     pub(crate) fn permit(&mut self, c: ClientId, now: Instant) -> Result<(), Failure> {
         self.end_idle(now);
+        self.asking = self.client(c)?.role;
         let client = self.client(c)?;
         let (last_used, refusal) = match client.role {
             Role::Window => (&mut self.active, failure(Code::Locked, "Ferrokey is locked")),
@@ -214,7 +218,12 @@ impl Service {
         // Not knowing isn't the same as there being none.
         let exists = vault.try_exists().map_err(|e| failure(Code::Failed, format!("{}: {e}", vault.display())))?;
         self.was_missing |= self.store.is_some() && !exists;
-        Ok(Reply::Status { exists, locked: !self.unlocked(), vault })
+        let backup = match store::backup(&vault) {
+            // Nobody needs it now.
+            Err(_) if exists => None,
+            found => found.map_err(|e| failure(Code::Failed, e))?,
+        };
+        Ok(Reply::Status { exists, locked: !self.unlocked(), vault, backup })
     }
 
     fn create(&mut self, c: ClientId, password: &str, now: Instant) -> Response {
@@ -252,6 +261,10 @@ impl Service {
                     true
                 }
                 Err(StoreError::Vault(VaultError::WrongPassword)) => false,
+                // It was there when the command line looked, just before it asked for the password.
+                Err(StoreError::Missing(path)) if self.asking == Role::Cli => {
+                    return Err(failure(Code::NoVault, gone_during_command(&path)));
+                }
                 Err(e @ StoreError::Missing(_)) => return Err(failure(Code::NoVault, e)),
                 Err(e) => return Err(failure(Code::Failed, e)),
             }
@@ -385,6 +398,9 @@ impl Service {
             // Not locked: what's in memory may be the last copy.
             StoreError::Missing(path) => {
                 self.was_missing = true;
+                if self.asking == Role::Cli {
+                    return failure(Code::Failed, gone_during_command(&path));
+                }
                 let m = format!(
                     "the vault file {} is gone, so nothing can be saved. Put the original back if you can, for \
                      example from the Recycle Bin. There may be a backup beside it, ending in .bak, but it may lack the \
@@ -428,6 +444,15 @@ impl Service {
 
 fn failure(code: Code, message: impl ToString) -> Failure {
     Failure { code, message: message.to_string() }
+}
+
+/// For the command line. The window has other advice, because there the logins can still be looked up.
+fn gone_during_command(vault: &Path) -> String {
+    format!(
+        "the vault file {} is gone, so nothing was saved. Put it back, for example from the Recycle Bin, then run the \
+         command again",
+        vault.display()
+    )
 }
 
 fn no_such_login() -> Failure {
@@ -486,32 +511,6 @@ fn summary(e: &Entry) -> Summary {
         rules: e.rules.iter().map(known).collect(),
         has_totp: !e.totp.is_empty(),
     }
-}
-
-/// A link with an `@` may hold a name and password, so of that only the host is shown, or nothing.
-fn without_password(url: &str) -> String {
-    let Some((before, after)) = url.rsplit_once('@') else { return url.into() };
-    // With one of these before the last `@`, what looks like the host may be part of the name or password.
-    let host_follows = before.split_once("://").is_some_and(|(_, user)| !user.contains(['/', '?', '#']));
-    let host = if host_follows {
-        page_host(url)
-    } else if after.contains('.') {
-        // Most likely the real host, so what comes before it is a name or password.
-        None
-    } else {
-        plain_host(url)
-    };
-    host.unwrap_or_default()
-}
-
-/// The host of a link whose `@` comes later, as in `https://medium.com/@name`. None unless a plain host name is all
-/// there is before the first `/`, `?` or `#`. With a port, `bob.smith:12/3@a.example` would show a user name.
-fn plain_host(url: &str) -> Option<String> {
-    let only = |s: &str, signs: &[char]| s.chars().all(|c| c.is_ascii_alphanumeric() || signs.contains(&c));
-    let (scheme, rest) = url.split_once("://")?;
-    let host = &rest[..rest.find(['/', '?', '#'])?];
-    let plain = !scheme.is_empty() && only(scheme, &['+', '.', '-']) && only(host, &['.', '-']) && host.contains('.');
-    if plain { page_host(&format!("https://{host}")) } else { None }
 }
 
 /// Read and understand an export: the first half of `Import`. It may take as long as the drive likes, so the

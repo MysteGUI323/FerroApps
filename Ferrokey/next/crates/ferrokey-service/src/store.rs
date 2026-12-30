@@ -225,6 +225,15 @@ fn refuse_existing(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// The backup beside a vault, if there is one. Only looks for it and never opens it.
+pub(crate) fn backup(vault: &Path) -> Result<Option<PathBuf>, StoreError> {
+    match refuse_existing(&vault.with_extension("bak")) {
+        Ok(()) => Ok(None),
+        Err(StoreError::Exists(backup)) => Ok(Some(backup)),
+        Err(e) => Err(e),
+    }
+}
+
 /// A vault called `x.bak` would be its own backup, and a password change would delete it.
 fn check_name(path: &Path) -> Result<(), StoreError> {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bak") || e.eq_ignore_ascii_case("tmp")) {

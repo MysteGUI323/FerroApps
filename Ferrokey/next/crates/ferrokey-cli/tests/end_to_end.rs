@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -183,7 +183,22 @@ impl Trial {
 
     /// Run the command line with this input, to the end of its output.
     fn run(&self, args: &[&str], input: &str) -> Ran {
-        let mut child = self.command(args).spawn().unwrap();
+        self.run_command(self.command(args), input)
+    }
+
+    /// The same, when whoever reads its output is gone already.
+    fn run_unheard(&self, args: &[&str], input: &str) -> Ran {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let mut c = self.command(args);
+        c.stdout(writer);
+        self.run_command(c, input)
+    }
+
+    fn run_command(&self, mut command: Command, input: &str) -> Ran {
+        let mut child = command.spawn().unwrap();
+        // It holds the other end of the output.
+        drop(command);
         let mut stdin = child.stdin.take().unwrap();
         // It may well stop before it has read everything.
         let _ = stdin.write_all(input.as_bytes());
@@ -382,12 +397,85 @@ fn a_new_master_password() {
 fn the_password_is_asked_for_only_when_it_helps() {
     let t = Trial::new();
     let vault = t.vault();
-    let none = t.run(&["list"], AUTH).fails().contains("run `ferrokey init` first").lacks("password");
-    none.contains(vault.to_str().unwrap());
+    let none = t.run(&["list"], AUTH).fails().contains(&format!("there's no vault at {}", vault.display()));
+    none.contains("put it back there").contains("run `ferrokey init`").lacks("password").lacks("backup");
     t.run(&["init"], &AUTH.repeat(2)).ok().contains(vault.to_str().unwrap());
     t.run(&["init"], &AUTH.repeat(2)).fails().contains("already exists").lacks("password");
     // The login's own only after the master password was right.
     t.run(&["add", "A"], "wrong password\nzebra\n").fails().lacks("Password for this entry").lacks("zebra");
+}
+
+#[test]
+fn a_backup_without_its_vault_is_pointed_out_before_any_password() {
+    let t = Trial::with_vault();
+    t.run(&["add", "A"], &format!("{AUTH}x\n")).ok();
+    let backup = t.dir.path().join("vault.bak");
+    let raw = fs::read(&backup).unwrap();
+    fs::remove_file(t.vault()).unwrap();
+    for args in [&["list"][..], &["init"], &["add", "B"], &["passwd"], &["rm", "a"]] {
+        let ran = t.run(args, &AUTH.repeat(3)).fails().contains("the vault file is gone").lacks("password");
+        ran.contains(&format!("there's a backup at {}", backup.display()))
+            .contains("Recycle Bin")
+            .contains("rename the backup to vault.fkv")
+            .contains("may lack your latest change");
+    }
+    assert!(!t.vault().exists() && fs::read(&backup).unwrap() == raw);
+    // The advice works.
+    fs::rename(&backup, t.vault()).unwrap();
+    t.run(&["list"], AUTH).ok().contains("0 entries");
+}
+
+#[test]
+fn a_saved_change_is_no_failure_when_nobody_reads_the_output() {
+    let t = Trial::new();
+    let file = t.dir.path().join("export.csv");
+    fs::write(&file, "name,username,password\nImported,u,zebra\n").unwrap();
+    let login = format!("{AUTH}zebra\n");
+    let passwords = format!("{AUTH}another päss\nanother päss\n");
+    for (args, input) in [
+        (&["init"][..], AUTH.repeat(2).as_str()),
+        (&["add", "A"], &login),
+        (&["rule", "add", "a", "--exe", "a.exe"], AUTH),
+        (&["rule", "rm", "a", "1"], AUTH),
+        (&["seq", "a", "{PASSWORD}"], AUTH),
+        (&["import", "protonpass", file.to_str().unwrap()], AUTH),
+        (&["rm", "imported"], AUTH),
+        (&["passwd"], &passwords),
+    ] {
+        let ran = t.run_unheard(args, input).ok().contains("saved, but the output can't be written");
+        ran.lacks("error").lacks("zebra");
+    }
+    t.run(&["show", "a"], "another päss\n").ok().contains("Sequence: {PASSWORD}\n").lacks("Rule");
+    t.run(&["list"], "another päss\n").ok().contains("1 entries");
+    // Without a change, the output was all there was to it.
+    t.run_unheard(&["list"], "another päss\n").fails().contains("the output can't be written").lacks("saved");
+}
+
+/// Some programs put one in front of what they pipe.
+#[test]
+fn a_byte_order_mark_is_not_part_of_the_password() {
+    let t = Trial::new();
+    t.run(&["init"], &format!("\u{feff}{}", AUTH.repeat(2))).ok();
+    t.run(&["list"], AUTH).ok();
+    t.run(&["list"], &format!("\u{feff}{AUTH}")).ok();
+    // Only one, and only at the very start.
+    t.run(&["list"], &format!("\u{feff}\u{feff}{AUTH}")).fails().contains("wrong master password");
+    t.run(&["add", "A"], &format!("\u{feff}{AUTH}\u{feff}x\n")).ok();
+    t.run(&["show", "a", "--reveal"], AUTH).ok().contains("Password: \u{feff}x\n");
+}
+
+#[test]
+fn show_hides_notes_and_passwords_in_links() {
+    let t = Trial::with_vault();
+    let mut e = Entry::new("A", 1);
+    e.notes = "zebra\nnotes".into();
+    e.urls = ["https://b.example/x", "https://bob:zebra@a.example/x", "bob:zebra@a.example/x"].map(Into::into).into();
+    Store::open(&t.vault(), PW).unwrap().change(|d| d.entries.push(e)).unwrap();
+    let shown = t.run(&["show", "a"], AUTH).ok().contains("\nNotes: hidden (use --reveal)\n");
+    let shown = shown.contains("URL:      https://b.example/x\nURL:      a.example\nURL:      hidden (use --reveal)\n");
+    shown.lacks("zebra").lacks("bob");
+    let shown = t.run(&["show", "a", "--reveal"], AUTH).ok().contains("Notes:\nzebra\nnotes\n");
+    shown.contains("URL:      https://bob:zebra@a.example/x\nURL:      bob:zebra@a.example/x\n").lacks("hidden");
 }
 
 #[test]
@@ -492,6 +580,20 @@ fn a_vault_changed_meanwhile_is_not_overwritten() {
     stdin.write_all(b"zebra\n").unwrap();
     t.finish(child).fails().contains("nothing was saved").contains("try again").lacks("zebra");
     t.run(&["list"], AUTH).ok().contains("From elsewhere").contains("1 entries");
+}
+
+#[test]
+fn a_vault_gone_meanwhile_is_told_to_the_command_line_in_its_own_words() {
+    let t = Trial::with_vault();
+    let (child, mut stdin) = half_an_add(&t);
+    let raw = fs::read(t.vault()).unwrap();
+    fs::remove_file(t.vault()).unwrap();
+    stdin.write_all(b"zebra\n").unwrap();
+    let ran = t.finish(child).fails().contains(&format!("the vault file {} is gone", t.vault().display()));
+    ran.contains("nothing was saved").contains("Put it back").contains("run the command again").lacks("write down");
+    assert!(!t.vault().exists());
+    fs::write(t.vault(), raw).unwrap();
+    t.run(&["list"], AUTH).ok().contains("0 entries");
 }
 
 #[test]

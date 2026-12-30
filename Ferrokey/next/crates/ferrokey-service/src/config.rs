@@ -75,8 +75,13 @@ impl fmt::Debug for Config {
 
 #[derive(Debug, thiserror::Error)]
 pub enum VaultPathError {
-    #[error("the trial version never opens the real Ferrokey's folder, and {0} is in it; use a copy elsewhere")]
+    #[error("the trial version never opens the real Ferrokey's folder, and {0} is in it")]
     Real(PathBuf),
+    #[error(
+        "the trial version only opens a vault in its own folder, and {0} isn't in {1}. Put a copy of that vault there, \
+         named vault.fkv, and take \"vault_path\" out of the config.json in that folder"
+    )]
+    Outside(PathBuf, PathBuf),
     #[error("can't tell where {0} leads: {1}")]
     Unknown(PathBuf, io::Error),
     #[error(
@@ -126,10 +131,11 @@ impl Config {
     }
 
     /// The vault file: the configured one, or `vault.fkv` in `dir`.
-    /// A trial build refuses anything in the real Ferrokey's folder.
+    /// A trial build refuses anything outside `dir`, and `dir` itself if it's the real Ferrokey's.
     pub fn vault_path(&self, dir: &Path) -> Result<PathBuf, VaultPathError> {
         let path = self.vault_path.clone().unwrap_or_else(|| dir.join("vault.fkv"));
         refuse_real(&path)?;
+        refuse_elsewhere(&path, dir)?;
         // Lost settings may have said the vault is elsewhere. Without this, a new, empty one would be offered here.
         let lost = || self.unread.0.load(Ordering::Relaxed) || !matches!(any_put_aside(dir), Ok(false));
         if self.vault_path.is_none() && !matches!(path.try_exists(), Ok(true)) && lost() {
@@ -189,13 +195,27 @@ fn refuse_real(path: &Path) -> Result<(), VaultPathError> {
     refuse_inside(path, &identity::real_dir().ok_or_else(no_folder)?)
 }
 
+/// In a trial build, an error if `path` isn't in its own folder `dir`: any other vault may be the real one.
+fn refuse_elsewhere(path: &Path, dir: &Path) -> Result<(), VaultPathError> {
+    if !identity::TRIAL {
+        return Ok(());
+    }
+    let (at, own) = (plain(path)?, plain(dir)?);
+    // Not the folder itself either: the backup and the temporary file would be beside it.
+    if at != own && at.starts_with(own) { Ok(()) } else { Err(VaultPathError::Outside(path.into(), dir.into())) }
+}
+
 /// An error if `path` is in the folder `real`, or if that can't be told.
 fn refuse_inside(path: &Path, real: &Path) -> Result<(), VaultPathError> {
-    let plain = |p: &Path| match resolve(p) {
-        Ok(p) => Ok(PathBuf::from(p.to_string_lossy().to_lowercase())),
-        Err(e) => Err(VaultPathError::Unknown(p.into(), e)),
-    };
     if plain(path)?.starts_with(plain(real)?) { Err(VaultPathError::Real(path.into())) } else { Ok(()) }
+}
+
+/// Where a path really leads, in a form that can be compared.
+fn plain(path: &Path) -> Result<PathBuf, VaultPathError> {
+    match resolve(path) {
+        Ok(p) => Ok(p.to_string_lossy().to_lowercase().into()),
+        Err(e) => Err(VaultPathError::Unknown(path.into(), e)),
+    }
 }
 
 /// Where a path really leads, following folder links. The last parts needn't exist yet.
@@ -464,7 +484,49 @@ mod tests {
         assert_eq!(c.vault_path(dir.path()).unwrap(), dir.path().join("vault.fkv"));
         let other = dir.path().join("sub").join("mine.fkv");
         c.vault_path = Some(other.clone());
-        assert_eq!(c.vault_path(Path::new("C:\\unused")).unwrap(), other);
+        assert_eq!(c.vault_path(dir.path()).unwrap(), other);
+        if !identity::TRIAL {
+            assert_eq!(c.vault_path(Path::new("C:\\unused")).unwrap(), other);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "trial")]
+    fn trial_only_opens_a_vault_in_its_own_folder() {
+        let dir = tempdir().unwrap();
+        let (own, elsewhere) = (dir.path().join("ferrokey-trial"), dir.path().join("elsewhere"));
+        for folder in [&own, &elsewhere] {
+            fs::create_dir(folder).unwrap();
+        }
+        fs::write(elsewhere.join("vault.fkv"), "").unwrap();
+        junction(&own.join("out"), &elsewhere);
+        junction(&elsewhere.join("in"), &own);
+        let ask = |path: PathBuf| Config { vault_path: Some(path), ..Default::default() }.vault_path(&own);
+
+        for outside in [
+            elsewhere.join("vault.fkv"),
+            elsewhere.join("new").join("vault.fkv"),
+            dir.path().join("ferrokey-trial2").join("vault.fkv"),
+            own.join("..").join("elsewhere").join("vault.fkv"),
+            own.join("out").join("vault.fkv"),
+            // Its backup would be beside the folder, not in it.
+            own.clone(),
+        ] {
+            let e = ask(outside.clone()).unwrap_err().to_string();
+            assert!(e.contains("only opens a vault in its own folder"), "{}: {e}", outside.display());
+        }
+        for inside in [
+            own.join("vault.fkv"),
+            own.join("sub").join("mine.fkv"),
+            dir.path().join("FERROKEY-trial").join("v.fkv"),
+            elsewhere.join("in").join("vault.fkv"),
+        ] {
+            assert_eq!(ask(inside.clone()).unwrap(), inside);
+        }
+        // The folder needn't exist yet.
+        let new = dir.path().join("new");
+        assert!(Config::default().vault_path(&new).is_ok());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 2);
     }
 
     #[test]

@@ -5,7 +5,7 @@ mod prompt;
 
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,6 +15,8 @@ use clap::{Parser, Subcommand};
 use ferrokey_core::edit::Fields;
 use ferrokey_core::entry::{DEFAULT_SEQUENCE, MatchRule};
 use ferrokey_core::sequence::{self, Action};
+use ferrokey_core::site::without_password;
+use ferrokey_core::vault::MIN_PASSWORD;
 use ferrokey_core::window::{WindowInfo, check_rule};
 use ferrokey_core::{password, totp};
 use ferrokey_os::{typing, window};
@@ -46,7 +48,7 @@ enum Cmd {
     /// Show one entry
     Show {
         entry: String,
-        /// Also print the password and current TOTP code
+        /// Also print the password, current TOTP code, notes and whole links
         #[arg(long)]
         reveal: bool,
     },
@@ -144,6 +146,14 @@ macro_rules! say {
 
 const NO_OUTPUT: &str = "the output can't be written";
 
+/// Say what a change did. It's saved by now, so output that can't be written mustn't make it look like it wasn't.
+fn saved(report: impl FnOnce() -> Result<()>) -> Result<()> {
+    if report().is_err() {
+        let _ = writeln!(io::stderr(), "saved, but {NO_OUTPUT}");
+    }
+    Ok(())
+}
+
 /// Print a line that holds a secret. In one piece, because std passes a whole line straight on, but would gather
 /// parts in a buffer nobody wipes.
 fn say_secret(label: &str, secret: &str) -> Result<()> {
@@ -182,8 +192,10 @@ fn run(cmd: Cmd) -> Result<()> {
             let mut v = Vault::open()?;
             let login = v.find(&entry)?;
             v.change(Request::Delete { id: login.id })?;
-            say!("Removed \"{}\".", login.title);
-            Ok(())
+            saved(|| {
+                say!("Removed \"{}\".", login.title);
+                Ok(())
+            })
         }
         Cmd::Gen { length, no_symbols } => say_secret("", &Zeroizing::new(password::generate(length, !no_symbols)?)),
         Cmd::Rule { action: RuleCmd::Add { entry, exe, title } } => add_rule(&entry, exe, title),
@@ -197,8 +209,10 @@ fn run(cmd: Cmd) -> Result<()> {
             let mut v = Vault::open()?;
             let new = new_password(&mut v.prompt)?;
             v.change(Request::ChangePassword { new })?;
-            say!("Master password changed.");
-            Ok(())
+            saved(|| {
+                say!("Master password changed.");
+                Ok(())
+            })
         }
     }
 }
@@ -212,10 +226,11 @@ struct Vault {
 impl Vault {
     fn open() -> Result<Self> {
         let mut client = Client::connect()?;
-        let Reply::Status { exists, locked, vault } = client.ask(Request::Status)? else { return unexpected() };
-        // Gone but still unlocked: signing in explains what to do.
-        if !exists && locked {
-            bail!("no vault at {} yet; run `ferrokey init` first", vault.display());
+        let Reply::Status { exists, locked, vault, backup } = client.ask(Request::Status)? else {
+            return unexpected();
+        };
+        if !exists {
+            bail!(no_vault(&vault, backup.as_deref(), locked));
         }
         let mut prompt = Prompt::default();
         let password = prompt.password("Master password: ")?;
@@ -245,7 +260,8 @@ impl Vault {
     fn change(&mut self, r: Request) -> Result<Reply> {
         let reply = self.client.ask(r)?;
         if let Reply::Warning(text) = &reply {
-            say!("Warning: {text}.");
+            // Not on standard output, which may be closed: this mustn't get lost, or make the change look failed.
+            let _ = writeln!(io::stderr(), "Warning: {text}.");
         }
         Ok(reply)
     }
@@ -261,10 +277,31 @@ fn unexpected<T>() -> Result<T> {
     bail!("Ferrokey gave an unexpected answer; are its programs from the same version?")
 }
 
+/// Why there's no point in asking for a password.
+fn no_vault(vault: &Path, backup: Option<&Path>, locked: bool) -> String {
+    let (at, name) = (vault.display(), vault.file_name().unwrap_or_default().display());
+    match backup {
+        // An older vault in its place would replace what's in memory, which may be the last copy.
+        _ if !locked => format!(
+            "the vault file {at} is gone. Put the original back if you can (for example from the Recycle Bin), and \
+             don't lock or quit Ferrokey before that: it still has your logins open."
+        ),
+        Some(backup) => format!(
+            "the vault file is gone, but there's a backup at {}. Put the original vault back if you can (for example \
+             from the Recycle Bin), or rename the backup to {name}. It may lack your latest change.",
+            backup.display()
+        ),
+        None => format!(
+            "there's no vault at {at}. If you had one, put it back there. To start a new, empty one, run `ferrokey \
+             init`."
+        ),
+    }
+}
+
 fn new_password(prompt: &mut Prompt) -> Result<Zeroizing<String>> {
     let a = prompt.password("New master password: ")?;
-    if a.chars().count() < 10 {
-        bail!("use at least 10 characters (a few random words works well)");
+    if a.chars().count() < MIN_PASSWORD {
+        bail!("use at least {MIN_PASSWORD} characters (a few random words works well)");
     }
     let b = prompt.password("Repeat it: ")?;
     if *a != *b {
@@ -275,15 +312,20 @@ fn new_password(prompt: &mut Prompt) -> Result<Zeroizing<String>> {
 
 fn init() -> Result<()> {
     let mut client = Client::connect()?;
-    let Reply::Status { exists, vault, .. } = client.ask(Request::Status)? else { return unexpected() };
+    let Reply::Status { exists, locked, vault, backup } = client.ask(Request::Status)? else { return unexpected() };
     if exists {
         bail!("a vault already exists at {}", vault.display());
     }
+    if backup.is_some() || !locked {
+        bail!(no_vault(&vault, backup.as_deref(), locked));
+    }
     let password = new_password(&mut Prompt::default())?;
     client.ask(Request::Create { password })?;
-    say!("Created vault at {}", vault.display());
-    say!("There is no way to recover it if you forget the master password.");
-    Ok(())
+    saved(|| {
+        say!("Created vault at {}", vault.display());
+        say!("There is no way to recover it if you forget the master password.");
+        Ok(())
+    })
 }
 
 fn import(file: PathBuf, include_trash: bool) -> Result<()> {
@@ -295,21 +337,23 @@ fn import(file: PathBuf, include_trash: bool) -> Result<()> {
     let Reply::Imported { found, added, updated, unchanged, kept, skipped_trashed, skipped_other } = reply else {
         return unexpected();
     };
-    say!("Proton Pass: {found} logins -> {added} added, {updated} updated, {unchanged} unchanged, {kept} kept.");
-    if kept > 0 {
-        say!("Kept: the export had something else for {kept} of them, but what's in Ferrokey stayed.");
-    }
-    if skipped_trashed > 0 {
-        say!("Skipped {skipped_trashed} trashed items (use --include-trash to keep them).");
-    }
-    for (kind, n) in &skipped_other {
-        say!("Skipped {n} non-login item(s) of type '{kind}'.");
-    }
-    say!(
-        "\nThe export file holds all your passwords in plain text: delete {} now (and empty the Recycle Bin).",
-        file.display()
-    );
-    Ok(())
+    saved(|| {
+        say!("Proton Pass: {found} logins -> {added} added, {updated} updated, {unchanged} unchanged, {kept} kept.");
+        if kept > 0 {
+            say!("Kept: the export had something else for {kept} of them, but what's in Ferrokey stayed.");
+        }
+        if skipped_trashed > 0 {
+            say!("Skipped {skipped_trashed} trashed items (use --include-trash to keep them).");
+        }
+        for (kind, n) in &skipped_other {
+            say!("Skipped {n} non-login item(s) of type '{kind}'.");
+        }
+        say!(
+            "\nThe export file holds all your passwords in plain text: delete {} now (and empty the Recycle Bin).",
+            file.display()
+        );
+        Ok(())
+    })
 }
 
 fn list(query: String) -> Result<()> {
@@ -340,7 +384,10 @@ fn show(entry: &str, reveal: bool) -> Result<()> {
         }
     }
     for u in &e.urls {
-        say!("URL:      {u}");
+        let shown = if reveal { u.clone() } else { without_password(u) };
+        // Nothing is left of a link that can't be told apart from the name and password in it.
+        let hidden = shown.is_empty() && !u.is_empty();
+        say!("URL:      {}", if hidden { "hidden (use --reveal)" } else { &shown });
     }
     if !e.group.is_empty() {
         say!("Group:    {}", e.group);
@@ -350,7 +397,11 @@ fn show(entry: &str, reveal: bool) -> Result<()> {
         say!("Rule {}:   {r}", i + 1);
     }
     if !e.notes.is_empty() {
-        say_secret("Notes:\n", &e.notes)?;
+        if reveal {
+            say_secret("Notes:\n", &e.notes)?;
+        } else {
+            say!("Notes: hidden (use --reveal)");
+        }
     }
     Ok(())
 }
@@ -363,8 +414,10 @@ fn add(mut login: Fields, generate: Option<usize>) -> Result<()> {
     };
     let (id, title) = (Uuid::new_v4(), login.title.clone());
     v.change(Request::Put { id, before: None, after: login })?;
-    say!("Added {}  {title}", short(id));
-    Ok(())
+    saved(|| {
+        say!("Added {}  {title}", short(id));
+        Ok(())
+    })
 }
 
 fn add_rule(entry: &str, exe: Option<String>, title: Option<String>) -> Result<()> {
@@ -380,8 +433,10 @@ fn add_rule(entry: &str, exe: Option<String>, title: Option<String>) -> Result<(
     let shown = rule.to_string();
     after.rules.push(rule);
     v.edit(login.id, before, after)?;
-    say!("Linked \"{}\" to {shown}", login.title);
-    Ok(())
+    saved(|| {
+        say!("Linked \"{}\" to {shown}", login.title);
+        Ok(())
+    })
 }
 
 fn list_rules(entry: Option<&str>) -> Result<()> {
@@ -413,8 +468,10 @@ fn remove_rule(entry: &str, number: usize) -> Result<()> {
     let mut after = before.clone();
     let removed = after.rules.remove(number - 1);
     v.edit(login.id, before, after)?;
-    say!("Removed rule: {removed}");
-    Ok(())
+    saved(|| {
+        say!("Removed rule: {removed}");
+        Ok(())
+    })
 }
 
 fn set_sequence(entry: &str, sequence: Option<String>) -> Result<()> {
@@ -427,8 +484,10 @@ fn set_sequence(entry: &str, sequence: Option<String>) -> Result<()> {
     let after = Fields { sequence: sequence.clone(), ..before.clone() };
     v.edit(login.id, before, after)?;
     let shown = sequence.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_SEQUENCE);
-    say!("Sequence for \"{}\": {shown}", login.title);
-    Ok(())
+    saved(|| {
+        say!("Sequence for \"{}\": {shown}", login.title);
+        Ok(())
+    })
 }
 
 fn matches(exe_path: String, title: String) -> Result<()> {
@@ -563,6 +622,23 @@ mod tests {
         assert_eq!(order.take(), ["wait 7", "keys", "type [Delay(5)]"]);
         assert!(go(false).unwrap_err().to_string().contains("nothing was typed"));
         assert_eq!(order.take(), ["wait 7", "keys"]);
+    }
+
+    #[test]
+    fn a_vault_gone_while_the_tray_has_it_open_is_not_given_up() {
+        let vault = Path::new(r"C:\x\mine.fkv");
+        for backup in [None, Some(Path::new(r"C:\x\mine.bak"))] {
+            let m = no_vault(vault, backup, false);
+            assert!(m.contains("mine.fkv is gone") && m.contains("don't lock or quit"), "{m}");
+            assert!(!m.contains("init") && !m.contains("rename"), "{m}");
+            // Locked, there's nothing to lose by it.
+            let m = no_vault(vault, backup, true);
+            assert!(!m.contains("don't lock"), "{m}");
+            assert!(
+                m.contains(if backup.is_some() { "rename the backup to mine.fkv" } else { "ferrokey init" }),
+                "{m}"
+            );
+        }
     }
 
     #[test]

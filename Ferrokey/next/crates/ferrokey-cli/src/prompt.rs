@@ -30,7 +30,8 @@ impl Prompt {
         if terminal {
             show("(input will be visible) ");
         }
-        if self.piped.is_none() {
+        let first = self.piped.is_none();
+        if first {
             let input = io::stdin().as_handle().try_clone_to_owned().context("there's no input to read")?;
             self.piped = Some(Reader::new(File::from(input)));
         }
@@ -43,7 +44,9 @@ impl Prompt {
         };
         // The error would hold the password.
         let Ok(text) = std::str::from_utf8(&line) else { bail!("the password isn't UTF-8 text") };
-        Ok(Zeroizing::new(text.trim_end_matches('\r').to_string()))
+        // Some programs put a byte order mark in front of what they pipe.
+        let mark = if first && !terminal { "\u{feff}" } else { "" };
+        Ok(Zeroizing::new(text.strip_prefix(mark).unwrap_or(text).trim_end_matches('\r').to_string()))
     }
 }
 

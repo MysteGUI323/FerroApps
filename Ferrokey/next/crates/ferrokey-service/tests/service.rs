@@ -391,6 +391,44 @@ fn a_place_that_cant_be_looked_at_is_not_reported_as_empty() {
 }
 
 #[test]
+fn status_names_a_backup_without_opening_it() {
+    let (dir, mut s) = empty();
+    let c = s.connect(Role::Cli);
+    let now = Instant::now();
+    let mut backup = || match s.handle(c, Request::Status, now).unwrap() {
+        Reply::Status { backup, .. } => backup,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(backup(), None);
+    let path = dir.path().join("vault.bak");
+    fs::write(&path, "").unwrap();
+    // Opening it would fail.
+    let _held = OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    assert_eq!(backup(), Some(path.clone()));
+    fs::write(vault(&dir), "").unwrap();
+    assert_eq!(backup(), Some(path));
+    // From a version that didn't say.
+    let old = r#"{"Status":{"exists":true,"locked":true,"vault":"a"}}"#;
+    assert!(matches!(serde_json::from_str(old).unwrap(), Reply::Status { backup: None, .. }));
+}
+
+#[test]
+#[cfg(feature = "trial")]
+fn trial_leaves_a_vault_elsewhere_alone() {
+    let (dir, elsewhere) = (tempdir().unwrap(), tempdir().unwrap());
+    let now = Instant::now();
+    for path in [vault(&elsewhere), elsewhere.path().join("new").join("vault.fkv")] {
+        Store::create(&vault(&elsewhere), PW, FAST).ok();
+        let mut s = with_settings(&dir, serde_json::json!({"vault_path": path}));
+        let c = s.connect(Role::Cli);
+        for r in [Request::Status, auth(PW), create(PW)] {
+            assert!(refused(s.handle(c, r, now), Code::Failed).contains("its own folder"));
+        }
+    }
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn status_names_the_configured_vault() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("sub").join("mine.fkv");
@@ -398,7 +436,7 @@ fn status_names_the_configured_vault() {
     let c = s.connect(Role::Cli);
     let now = Instant::now();
     assert!(matches!(s.handle(c, Request::Status, now).unwrap(),
-        Reply::Status { exists: false, locked: true, vault } if vault == path));
+        Reply::Status { exists: false, locked: true, vault, .. } if vault == path));
     s.handle(c, create(PW), now).unwrap();
     assert_eq!(status(s.handle(c, Request::Status, now)), (true, true));
     assert!(path.exists());
@@ -742,7 +780,12 @@ fn a_missing_file_keeps_what_is_open() {
         let m = refused(s.handle(w, r, now), Code::Failed);
         assert!(m.contains("vault.fkv") && m.contains("Recycle Bin") && m.contains("most recent change"), "{m}");
     }
-    refused(s.handle(c, auth(PW), now), Code::Failed);
+    // The command line can't be told to write anything down: its next command looks for the file first.
+    for r in [add("B"), Request::Delete { id }, change_password(OTHER_PW), auth(PW)] {
+        let m = refused(s.handle(c, r, now), Code::Failed);
+        assert!(m.contains("vault.fkv is gone, so nothing was saved") && m.contains("run the command again"), "{m}");
+        assert!(!m.contains("write down") && !m.contains("lock"), "{m}");
+    }
     // It can still be looked at, so recent changes can be written down.
     for who in [w, c] {
         assert_eq!(titles(s.handle(who, list(""), now)), ["A"]);
@@ -755,6 +798,15 @@ fn a_missing_file_keeps_what_is_open() {
     fs::write(vault(&dir), raw).unwrap();
     assert_eq!(titles(s.handle(w, list(""), now)), ["A"]);
     assert_eq!(titles(s.handle(c, list(""), now)), ["A"]);
+}
+
+#[test]
+fn a_file_gone_before_the_password_is_given_is_explained() {
+    let (dir, mut s, _) = service_with("A");
+    fs::remove_file(vault(&dir)).unwrap();
+    let c = s.connect(Role::Cli);
+    let m = refused(s.handle(c, auth(PW), Instant::now()), Code::NoVault);
+    assert!(m.contains("vault.fkv is gone") && m.contains("run the command again"), "{m}");
 }
 
 #[test]
@@ -827,7 +879,7 @@ fn an_open_vault_is_never_reported_as_lost_settings() {
     let raw = fs::read(vault(&dir)).unwrap();
     fs::remove_file(vault(&dir)).unwrap();
     assert!(matches!(s.handle(w, Request::Status, now).unwrap(),
-        Reply::Status { exists: false, locked: false, vault: v } if v == vault(&dir)));
+        Reply::Status { exists: false, locked: false, vault: v, .. } if v == vault(&dir)));
     for (who, r, code) in [(w, create(PW), Code::Invalid), (w, unlock(PW), Code::Failed), (c, auth(PW), Code::Failed)] {
         let m = refused(s.handle(who, r, now), code);
         assert!(m.contains("vault.fkv is gone") && !m.contains("Restart"), "{m}");

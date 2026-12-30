@@ -18,7 +18,9 @@ pub fn warning(vault_path: Result<PathBuf, VaultPathError>) -> Result<Option<Str
         Ok(_) => Ok(None),
         // The service tells its clients as well, and the user may only need to restart it.
         Err(e @ VaultPathError::SettingsLost(_)) => Ok(Some(format!("Ferrokey is running, but {e}."))),
-        Err(e @ (VaultPathError::Real(_) | VaultPathError::Unknown(..))) => Err(cannot_start(e)),
+        Err(e @ (VaultPathError::Real(_) | VaultPathError::Outside(..) | VaultPathError::Unknown(..))) => {
+            Err(cannot_start(e))
+        }
     }
 }
 
@@ -47,8 +49,11 @@ mod tests {
     fn a_vault_it_must_not_or_cannot_open_ends_it() {
         let path = PathBuf::from(r"C:\x\vault.fkv");
         assert_eq!(warning(Ok(path.clone())), Ok(None));
-        for e in [VaultPathError::Real(path.clone()), VaultPathError::Unknown(path, io::Error::other("no such drive"))]
-        {
+        for e in [
+            VaultPathError::Real(path.clone()),
+            VaultPathError::Outside(path.clone(), r"C:\y".into()),
+            VaultPathError::Unknown(path, io::Error::other("no such drive")),
+        ] {
             let message = e.to_string();
             let shown = warning(Err(e)).unwrap_err();
             assert!(shown.contains(&message) && shown.contains("can't start"), "{shown}");
