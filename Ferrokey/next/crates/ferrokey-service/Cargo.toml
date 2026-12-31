@@ -1,0 +1,22 @@
+[package]
+name = "ferrokey-service"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["trial"]
+# Its own data folder, pipe and settings, so it never meets the real vault.
+trial = []
+
+[dependencies]
+dirs.workspace = true
+ferrokey-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,35 @@
+[package]
+name = "ferrokey-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ferrokey"
+path = "src/main.rs"
+
+[features]
+default = ["trial"]
+# Without it, this would ask the real Ferrokey.
+trial = ["ferrokey-service/trial"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ferrokey-core.workspace = true
+ferrokey-os.workspace = true
+ferrokey-service.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[dev-dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+]

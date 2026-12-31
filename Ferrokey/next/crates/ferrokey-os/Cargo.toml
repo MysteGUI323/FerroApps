@@ -1,0 +1,29 @@
+[package]
+name = "ferrokey-os"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+enigo.workspace = true
+ferrokey-core.workspace = true
+tray-icon.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
